@@ -1,0 +1,20 @@
+# Build output
+bin/
+obj/
+publish/
+*.user
+*.suo
+
+# Local app data / secrets — never commit
+*.secret
+.session-secret
+settings.json
+settings.bak.json
+audit-log.jsonl
+crash-log.txt
+
+# OS / editor
+Thumbs.db
+Desktop.ini
+.vs/
+.idea/
