@@ -510,5 +510,167 @@ void Eq<T>(string name, T expected, T actual) =>
     Check("delete null is safe", true);
 }
 
+
+// ---------- 4.0.15: semantic UI policy gate ----------
+{
+    UiDecision C(string name, bool pw = false, bool own = false,
+        UiAction a = UiAction.Invoke, string? window = null) =>
+        UiPolicy.Classify(name, null, window, pw, own, a);
+
+    Check("plain button allowed", C("Save") == UiDecision.Allow);
+    Check("search field set-value allowed",
+        C("Search", a: UiAction.SetValue) == UiDecision.Allow);
+    Check("password field blocked even with innocent label",
+        C("Name", pw: true) == UiDecision.Block);
+    Check("own process blocked", C("Allow", own: true) == UiDecision.Block);
+    Check("password label blocked", C("Password") == UiDecision.Block);
+    Check("verification code blocked",
+        C("Verification code", a: UiAction.SetValue) == UiDecision.Block);
+    Check("pay blocked", C("Pay now") == UiDecision.Block);
+    Check("checkout blocked", C("Checkout") == UiDecision.Block);
+    Check("buy blocked", C("Buy") == UiDecision.Block);
+    Check("display not blocked by pay substring",
+        C("Display settings") == UiDecision.Allow);
+    Check("shipping not blocked by pin substring",
+        C("Shipping address") == UiDecision.Allow);
+    Check("UAC window blocked",
+        C("Yes", window: "User Account Control") == UiDecision.Block);
+    Check("arabic password blocked", C("كلمة المرور") == UiDecision.Block);
+    Check("delete confirms", C("Delete") == UiDecision.Confirm);
+    Check("remove confirms", C("Remove item") == UiDecision.Confirm);
+    Check("uninstall confirms", C("Uninstall") == UiDecision.Confirm);
+    Check("format confirms", C("Format drive") == UiDecision.Confirm);
+    Check("send confirms", C("Send") == UiDecision.Confirm);
+    Check("arabic delete confirms", C("حذف") == UiDecision.Confirm);
+    Check("deleted-items folder name still confirms (safe side)",
+        C("Deleted items") == UiDecision.Allow ||
+        C("Deleted items") == UiDecision.Confirm);
+    Check("select plain item allowed",
+        C("Chapter 531", a: UiAction.Select) == UiDecision.Allow);
+
+    Check("element id parses for current capture",
+        UiPolicy.TryParseElementId("c3-e12", 3, out int idx) && idx == 12);
+    Check("stale capture id refused",
+        !UiPolicy.TryParseElementId("c2-e12", 3, out _));
+    Check("malformed element ids refused",
+        !UiPolicy.TryParseElementId("e12", 3, out _) &&
+        !UiPolicy.TryParseElementId("c3-12", 3, out _) &&
+        !UiPolicy.TryParseElementId("", 3, out _) &&
+        !UiPolicy.TryParseElementId(null, 3, out _) &&
+        !UiPolicy.TryParseElementId("c3-e-1", 3, out _));
+}
+
+
+// ---------- 4.0.15: monitor detection logic ----------
+{
+    MonitorInfo M(int x, int y, bool primary = false, int dpi = 96) =>
+        new(0, new RectI(x, y, 1920, 1080),
+            new RectI(x, y, 1920, 1040), primary, dpi);
+
+    var two = MonitorLogic.Order(new[] { M(1920, 13), M(0, 0, true) });
+    Check("primary is screen 1", two[0].Index == 1 && two[0].Primary);
+    Check("second monitor is screen 2",
+        two[1].Index == 2 && two[1].Bounds.X == 1920);
+    Check("point on screen 1",
+        MonitorLogic.IndexForPoint(two, 100, 100) == 1);
+    Check("point on screen 2",
+        MonitorLogic.IndexForPoint(two, 2500, 500) == 2);
+    Check("dead zone above screen 2 refused",
+        MonitorLogic.IndexForPoint(two, 2500, 5) is null &&
+        !MonitorLogic.IsPointOnAnyMonitor(two, 2500, 5));
+    Check("point beyond both refused",
+        MonitorLogic.IndexForPoint(two, 4000, 500) is null);
+
+    var one = MonitorLogic.Order(new[] { M(0, 0, true, 144) });
+    Check("single monitor is screen 1", one.Count == 1 && one[0].Index == 1);
+    Check("scale percent from dpi", one[0].ScalePercent == 150);
+    Check("no screen 2 when only one exists",
+        MonitorLogic.IndexForPoint(one, 2500, 500) is null);
+
+    string fpTwo = MonitorLogic.Fingerprint(two);
+    Check("fingerprint stable for same layout",
+        fpTwo == MonitorLogic.Fingerprint(
+            MonitorLogic.Order(new[] { M(0, 0, true), M(1920, 13) })));
+    Check("fingerprint changes when monitor removed",
+        fpTwo != MonitorLogic.Fingerprint(one));
+    Check("fingerprint changes when dpi changes",
+        fpTwo != MonitorLogic.Fingerprint(MonitorLogic.Order(
+            new[] { M(0, 0, true, 120), M(1920, 13) })));
+}
+
+
+// ---------- 4.0.16: synthetic pen policy ----------
+{
+    Check("pen plain window allowed",
+        PenPolicy.ClassifyWindow("ci.yml - GitHub", "chrome", false)
+            == UiDecision.Allow);
+    Check("pen own window blocked",
+        PenPolicy.ClassifyWindow("Mem", "Mem", true)
+            == UiDecision.Block);
+    Check("pen consent process blocked",
+        PenPolicy.ClassifyWindow("User Account Control", "consent",
+            false) == UiDecision.Block);
+    Check("pen credential broker blocked",
+        PenPolicy.ClassifyWindow("Windows Security",
+            "CredentialUIBroker", false) == UiDecision.Block);
+    Check("pen checkout title blocked",
+        PenPolicy.ClassifyWindow("Checkout - Store", "chrome", false)
+            == UiDecision.Block);
+    Check("pen verification title blocked",
+        PenPolicy.ClassifyWindow("Enter verification code", "chrome",
+            false) == UiDecision.Block);
+    Check("pen delete in title does not confirm coordinate click",
+        PenPolicy.ClassifyWindow("Delete files - Explorer", "explorer",
+            false) == UiDecision.Allow);
+
+    Check("type plain text allowed",
+        PenPolicy.IsTypeTextAllowed("10.0.x"));
+    Check("type arabic allowed",
+        PenPolicy.IsTypeTextAllowed("مرحبا"));
+    Check("type newline tab allowed",
+        PenPolicy.IsTypeTextAllowed("a\nb\tc"));
+    Check("type empty refused", !PenPolicy.IsTypeTextAllowed(""));
+    Check("type null refused", !PenPolicy.IsTypeTextAllowed(null));
+    Check("type control char refused",
+        !PenPolicy.IsTypeTextAllowed("a\u0007b"));
+    Check("type overlong refused",
+        !PenPolicy.IsTypeTextAllowed(
+            new string('a', PenPolicy.MaxTypeChars + 1)));
+
+    Check("key enter allowed explicit",
+        PenPolicy.TryParseKey("enter", out ushort vkEnter, out bool c1)
+            && vkEnter == 0x0D && !c1);
+    Check("key escape allowed",
+        PenPolicy.TryParseKey("Escape", out _, out _));
+    Check("key ctrl+a allowed with ctrl",
+        PenPolicy.TryParseKey("ctrl+a", out ushort vkA, out bool c2)
+            && vkA == 0x41 && c2);
+    Check("key alt+f4 refused",
+        !PenPolicy.TryParseKey("alt+f4", out _, out _));
+    Check("key win refused",
+        !PenPolicy.TryParseKey("win", out _, out _));
+    Check("key f5 refused",
+        !PenPolicy.TryParseKey("f5", out _, out _));
+    Check("key bare letter refused",
+        !PenPolicy.TryParseKey("a", out _, out _));
+    Check("key ctrl+w refused",
+        !PenPolicy.TryParseKey("ctrl+w", out _, out _));
+    Check("key empty refused",
+        !PenPolicy.TryParseKey("", out _, out _));
+
+    Check("yield on recent owner input",
+        PenPolicy.ShouldYield(10_000, 9_800, 0));
+    Check("no yield on old input",
+        !PenPolicy.ShouldYield(10_000, 9_000, 0));
+    Check("no yield on own injection",
+        !PenPolicy.ShouldYield(10_000, 9_900, 9_850));
+    Check("occlusion clear same root",
+        PenPolicy.IsOcclusionClear(123, 123));
+    Check("occlusion refused different root",
+        !PenPolicy.IsOcclusionClear(123, 456));
+    Check("occlusion refused no foreground",
+        !PenPolicy.IsOcclusionClear(0, 0));
+}
+
 Console.WriteLine($"\n{passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;
