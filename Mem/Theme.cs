@@ -54,7 +54,10 @@ internal static class Theme
     /// <summary>Thick, unmissable keyboard focus frame.</summary>
     public static void DrawFocus(Graphics g, Rectangle rect)
     {
-        using var pen = new Pen(Focus, 2.5f);
-        g.DrawRectangle(pen, Rectangle.Inflate(rect, -2, -2));
+        // Cached pen (item 27); thickness honours the Windows focus
+        // border setting (item 17), never thinner than the old 2.5px.
+        float width = Math.Max(2.5f, WindowsAccessibility.FocusBorderWidth);
+        g.DrawRectangle(PaintCache.Pen(Focus, width),
+            Rectangle.Inflate(rect, -2, -2));
     }
 }

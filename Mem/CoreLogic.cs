@@ -100,6 +100,8 @@ internal static class SessionTiming
 /// </summary>
 internal static class PathValidation
 {
+    private static readonly char[] Separators = { '\\', '/' };
+
     private static bool IsSeparator(char c) => c is '\\' or '/';
 
     public static bool IsFullyQualifiedWindowsPath(string? raw) =>
@@ -121,8 +123,8 @@ internal static class PathValidation
         if (raw.Length >= 2 && IsSeparator(raw[0]) && IsSeparator(raw[1]))
         {
             string rest = raw[2..];
-            error = rest.StartsWith(".", StringComparison.Ordinal) ||
-                    rest.StartsWith("?", StringComparison.Ordinal)
+            error = rest.StartsWith('.') ||
+                    rest.StartsWith('?')
                 ? "Device paths are not allowed."
                 : "Network (UNC) paths are not allowed.";
             return null;
@@ -149,7 +151,7 @@ internal static class PathValidation
         string drive = char.ToUpperInvariant(raw[0]) + ":";
         var segments = new List<string>();
         foreach (string segment in raw[2..].Split(
-                     new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries))
+                     Separators, StringSplitOptions.RemoveEmptyEntries))
         {
             if (segment == ".") continue;
             if (segment == "..")
@@ -550,7 +552,7 @@ internal static class AllowButtonColors
 /// <summary>How Mem treats a URL the page asks to open or navigate to.</summary>
 internal enum UrlKind
 {
-    /// <summary>https on muse.ai or a subdomain: stays inside Mem.</summary>
+    /// <summary>https on the exact muse.ai host: stays inside Mem.</summary>
     Internal,
     /// <summary>about:blank / blob: / data: popup shells (sign-in flows
     /// open about:blank first): a real child window sharing the profile.</summary>
@@ -583,10 +585,9 @@ internal static class UrlClassifier
             case "data":
                 return UrlKind.ChildWindow;
             case "https":
-                // Exact host or true subdomain only: fakemuse.ai and
-                // muse.ai.evil.example are external.
-                return uri.Host.Equals("muse.ai", StringComparison.OrdinalIgnoreCase) ||
-                       uri.Host.EndsWith(".muse.ai", StringComparison.OrdinalIgnoreCase)
+                // Exact host only (4.0.18): subdomains are external,
+                // so a compromised *.muse.ai page gets no trust.
+                return uri.Host.Equals("muse.ai", StringComparison.OrdinalIgnoreCase)
                     ? UrlKind.Internal
                     : UrlKind.ExternalWeb;
             case "http":
@@ -679,6 +680,56 @@ internal static class WindowPlacement
         var first = areas[0];
         return (first.X + Math.Max(0, (first.Width - width) / 2),
                 first.Y + Math.Max(0, (first.Height - height) / 2));
+    }
+}
+
+
+/// <summary>Escapes control/bidi characters in dialog text so a
+/// request cannot visually reorder or hide what fadhel approves.
+/// Shown as \uXXXX; ordinary text (incl. Arabic) is untouched.</summary>
+internal static class DialogText
+{
+    public static string Escape(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        var sb = new System.Text.StringBuilder(text.Length);
+        foreach (char c in text)
+        {
+            bool bidi = c is '\u202A' or '\u202B' or '\u202C' or '\u202D'
+                or '\u202E' or '\u2066' or '\u2067' or '\u2068'
+                or '\u2069' or '\u200E' or '\u200F' or '\u061C'
+                or '\uFEFF';
+            bool control = (c < ' ' && c is not ('\n' or '\r' or '\t'))
+                || c == '\u007F';
+            if (bidi || control)
+                sb.Append(System.Globalization.CultureInfo.InvariantCulture,
+                    $"\\u{(int)c:X4}");
+            else sb.Append(c);
+        }
+        return sb.ToString();
+    }
+}
+
+/// <summary>Download policy: executable/script downloads always need
+/// local confirmation; ordinary files download directly.</summary>
+internal static class DownloadPolicy
+{
+    private static readonly HashSet<string> ExecutableExtensions = new(
+        StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe", ".msi", ".msix", ".appx", ".bat", ".cmd", ".ps1",
+        ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+        ".scr", ".com", ".pif", ".hta", ".cpl", ".msc", ".reg",
+        ".inf", ".url", ".scf", ".msp", ".jar", ".dll", ".sys"
+    };
+
+    public static bool NeedsConfirmation(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName)) return true;
+        string name = fileName.Trim().TrimEnd('.', ' ');
+        int dot = name.LastIndexOf('.');
+        if (dot < 0) return false;
+        return ExecutableExtensions.Contains(name[dot..]);
     }
 }
 
@@ -1044,4 +1095,38 @@ internal static class PenPolicy
     public static bool IsOcclusionClear(
         long foregroundRoot, long pointRoot) =>
         foregroundRoot != 0 && foregroundRoot == pointRoot;
+}
+
+/// <summary>
+/// Pure paint guards for owner-drawn controls (4.0.21 red-X fix).
+/// GDI+ DrawString throws ArgumentException ("Parameter is not
+/// valid") for a disposed/invalid font or a negative-size layout
+/// rectangle, and WinForms then paints the red-X placeholder.
+/// These helpers keep every rectangle non-negative and reject font
+/// specs that cannot produce a valid GDI+ font, so painting can
+/// fall back instead of crashing.
+/// </summary>
+public static class PaintGeometry
+{
+    /// <summary>Radio caption rectangle: starts after the circle,
+    /// width/height clamped at zero (never negative, even for a
+    /// zero-size or mid-layout control).</summary>
+    public static (float X, float Y, float Width, float Height)
+        RadioTextRect(float controlWidth, float controlHeight,
+            float dpiScale)
+    {
+        float scale = float.IsFinite(dpiScale) && dpiScale > 0
+            ? dpiScale : 1f;
+        float x = 14f * scale + 6f * scale;
+        float width = Math.Max(0f,
+            (float.IsFinite(controlWidth) ? controlWidth : 0f) - x);
+        float height = Math.Max(0f,
+            float.IsFinite(controlHeight) ? controlHeight : 0f);
+        return (x, 0f, width, height);
+    }
+
+    /// <summary>True only for a font spec GDI+ can honour.</summary>
+    public static bool IsValidFontSpec(string? family, float size) =>
+        !string.IsNullOrWhiteSpace(family) &&
+        float.IsFinite(size) && size > 0f && size <= 200f;
 }

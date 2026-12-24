@@ -77,7 +77,7 @@ internal sealed class SemanticUi
             error = "No foreground window.";
             return null;
         }
-        GetWindowThreadProcessId(hwnd, out uint pid);
+        _ = GetWindowThreadProcessId(hwnd, out uint pid);
         if (pid == (uint)Environment.ProcessId)
         {
             error = "Mem's own window is blocked for semantic control.";

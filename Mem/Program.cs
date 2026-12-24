@@ -11,6 +11,18 @@ internal static class Program
     private static EventWaitHandle? _showEvent;
     private static RegisteredWaitHandle? _showWait;
 
+    private static bool IsElevated()
+    {
+        try
+        {
+            using var identity =
+                System.Security.Principal.WindowsIdentity.GetCurrent();
+            return new System.Security.Principal.WindowsPrincipal(identity)
+                .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        }
+        catch { return false; }
+    }
+
     [STAThread]
     private static void Main(string[] args)
     {
@@ -26,12 +38,13 @@ internal static class Program
             UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) =>
         {
-            CrashLog.Write("ui-thread", e.Exception);
+            string crashId = CrashLog.Write("ui-thread", e.Exception);
             try
             {
                 MessageBox.Show(
                     "Mem hit an unexpected error and logged it to:\r\n" +
                     CrashLog.FilePath +
+                    $"\r\nRun {CrashLog.CorrelationId}, crash {crashId}." +
                     "\r\n\r\nControl state was not changed by this error. " +
                     "If Mem misbehaves, exit from the tray menu and reopen it.",
                     "Mem", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -52,7 +65,35 @@ internal static class Program
             e.SetObserved();
         };
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        // Item 41 — native WinForms dark mode (.NET 10): stock controls
+        // (checkboxes, text boxes, menus, dialogs) follow Mem's dark
+        // shell instead of flashing light. Owner-drawn surfaces keep
+        // the Theme palette, and High Contrast always wins: when the
+        // user chose it in Windows, Mem defers to system colours.
+        // Visual proof needs the owner's Windows (DPI/HC matrix).
+        try
+        {
+            Application.SetColorMode(SystemInformation.HighContrast
+                ? SystemColorMode.System
+                : SystemColorMode.Dark);
+        }
+        catch
+        {
+            // Older Windows without colour-mode support: the owner-
+            // drawn dark theme still applies everywhere it did before.
+        }
         Application.EnableVisualStyles();
+        // Item 46/49: honour the minidump opt-in from the first crash
+        // on, and enforce safe retention rules once at startup.
+        try
+        {
+            CrashLog.MinidumpEnabled = AppSettings.Load().CrashMinidump;
+            LocalDataInventory.PruneExpired();
+        }
+        catch
+        {
+            // Best-effort; MainForm loads settings again for real.
+        }
         Application.SetCompatibleTextRenderingDefault(false);
         // --minimized is used by the optional start-with-Windows entry:
         // Mem starts in the tray with control off.
@@ -62,7 +103,9 @@ internal static class Program
         // administrator": the old copy is closing, so this copy waits
         // briefly to take over the single-instance lock instead of
         // signalling the dying window and exiting.
-        bool restartedAdmin = args.Any(a =>
+        // Honored only from an actually elevated copy: a plain
+        // launch passing the flag cannot bypass single-instance.
+        bool restartedAdmin = IsElevated() && args.Any(a =>
             a.Equals("--restarted-admin", StringComparison.OrdinalIgnoreCase));
 
         _mutex = new Mutex(initiallyOwned: false, MutexName, out bool createdNew);
@@ -77,12 +120,8 @@ internal static class Program
         {
             owned = true; // previous copy died holding it; we own it now
         }
-        if (!owned && restartedAdmin)
-        {
-            // The old copy did not release in time; the user explicitly
-            // asked for the elevated copy, so it proceeds anyway.
-            owned = true;
-        }
+        // If the old copy never releases, do not run two copies:
+        // fall through to signalling it and exit.
         if (!owned)
         {
             // Another copy is running: ask it to show itself (unless

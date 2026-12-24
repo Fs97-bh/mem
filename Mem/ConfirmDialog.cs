@@ -42,6 +42,9 @@ internal sealed class ConfirmDialog : Form
         double interfaceFontSize = 10.0, int queuePosition = 1,
         Action? onStopControl = null)
     {
+        title = DialogText.Escape(title);
+        message = DialogText.Escape(message);
+        detail = DialogText.Escape(detail);
         float scale = (float)(Math.Clamp(interfaceFontSize, 8.5, 14.0) / 10.0);
         double sizeScale = Math.Min(scale, 1.25);
         Text = $"Mem — {title}";
@@ -207,6 +210,12 @@ internal sealed class ConfirmDialog : Form
             Margin = new Padding(6, 0, 0, 0),
             TabIndex = 1
         };
+        deny.AccessibleName = "Deny";
+        deny.AccessibleDescription =
+            "Refuses the request. Focus starts here; Enter and Escape deny.";
+        allow.AccessibleName = "Allow";
+        allow.AccessibleDescription =
+            "Approves exactly the request shown above.";
         deny.Click += (_, _) => Decide(false);
         allow.Click += (_, _) => Decide(true);
 
@@ -335,6 +344,9 @@ internal sealed class ConfirmDialog : Form
         _bar.Fraction = Math.Clamp(remaining / _totalSeconds, 0, 1);
     }
 
+    /// <summary>Session ended: close as denied (FIFO queue drain).</summary>
+    public void CloseAsDenied() => Decide(false);
+
     private void Decide(bool allowed)
     {
         if (_decided) return;
@@ -373,6 +385,9 @@ internal sealed class ShieldPanel : Panel
     {
         BackColor = Color.Transparent;
         DoubleBuffered = true;
+        // Decorative: the heading carries the meaning (item 11).
+        AccessibleRole = AccessibleRole.None;
+        TabStop = false;
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -459,10 +474,8 @@ internal sealed class RoundedPanel : Panel
         g.SmoothingMode = SmoothingMode.AntiAlias;
         var rect = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
         using var path = RoundedRect(rect, Radius);
-        using (var fill = new SolidBrush(BackColor))
-            g.FillPath(fill, path);
-        using var pen = new Pen(BorderColor);
-        g.DrawPath(pen, path);
+        g.FillPath(PaintCache.Brush(BackColor), path);
+        g.DrawPath(PaintCache.Pen(BorderColor), path);
     }
 }
 
@@ -482,6 +495,7 @@ internal sealed class CountdownBar : Panel
             if (Math.Abs(v - _fraction) < 0.001) return;
             _fraction = v;
             Invalidate();
+            AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
         }
     }
 
@@ -489,6 +503,21 @@ internal sealed class CountdownBar : Panel
     {
         BackColor = Color.Transparent;
         DoubleBuffered = true;
+        // Item 11: painted progress exposed as a progress bar whose
+        // value is the fraction of time left before auto-deny.
+        AccessibleRole = AccessibleRole.ProgressBar;
+        AccessibleName = "Time left before this request is denied";
+    }
+
+    protected override AccessibleObject CreateAccessibilityInstance() =>
+        new CountdownAccessibleObject(this);
+
+    private sealed class CountdownAccessibleObject(CountdownBar owner)
+        : ControlAccessibleObject(owner)
+    {
+        public override AccessibleRole Role => AccessibleRole.ProgressBar;
+        public override string? Value =>
+            $"{Math.Round(owner.Fraction * 100)}%";
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -498,8 +527,7 @@ internal sealed class CountdownBar : Panel
         float r = Height / 2f;
         using (var track = RoundedPanel.RoundedRect(
             new RectangleF(0, 0, Width, Height), r))
-        using (var brush = new SolidBrush(Color.FromArgb(64, 64, 64)))
-            g.FillPath(brush, track);
+        g.FillPath(PaintCache.Brush(Color.FromArgb(64, 64, 64)), track);
         float fillWidth = (float)(Width * _fraction);
         if (fillWidth < Height) return;
         using var fillPath = RoundedPanel.RoundedRect(
@@ -551,8 +579,8 @@ internal sealed class FluentButton : Button
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         // Paint the parent background first so rounded corners blend in.
-        using (var bg = new SolidBrush(Parent?.BackColor ?? Color.FromArgb(43, 43, 43)))
-            g.FillRectangle(bg, ClientRectangle);
+        g.FillRectangle(PaintCache.Brush(
+            Parent?.BackColor ?? Color.FromArgb(43, 43, 43)), ClientRectangle);
         int delta = _pressed ? -18 : _hover ? 14 : 0;
         var rect = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
         using var path = RoundedPanel.RoundedRect(rect, Height * 0.20f);
@@ -560,13 +588,11 @@ internal sealed class FluentButton : Button
             Shift(TopColor, delta), Shift(BottomColor, delta),
             LinearGradientMode.Vertical))
             g.FillPath(fill, path);
-        using (var edge = new Pen(Color.FromArgb(70, 255, 255, 255)))
-            g.DrawPath(edge, path);
+        g.DrawPath(PaintCache.Pen(Color.FromArgb(70, 255, 255, 255)), path);
         if (Focused)
         {
             var focusRect = Rectangle.Inflate(ClientRectangle, -4, -4);
-            using var focusPen = new Pen(Theme.Focus, 2.5f);
-            g.DrawRectangle(focusPen, focusRect);
+            g.DrawRectangle(PaintCache.Pen(Theme.Focus, 2.5f), focusRect);
         }
         TextRenderer.DrawText(g, Text, Font, ClientRectangle, ForeColor,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
@@ -598,7 +624,7 @@ internal static class DarkTitleBar
             if (DwmSetWindowAttribute(handle, 20, ref dark, sizeof(int)) != 0)
             {
                 // 19 = same attribute on older Windows 10 builds.
-                DwmSetWindowAttribute(handle, 19, ref dark, sizeof(int));
+                _ = DwmSetWindowAttribute(handle, 19, ref dark, sizeof(int));
             }
             // Explicit colors (Windows 11): 35 caption, 36 caption text,
             // 34 border. Ignored harmlessly where unsupported.
@@ -606,9 +632,9 @@ internal static class DarkTitleBar
             int caption = ColorRef(Color.FromArgb(24, 24, 24));
             int text = ColorRef(Color.FromArgb(243, 243, 243));
             int border = ColorRef(Color.FromArgb(48, 48, 48));
-            DwmSetWindowAttribute(handle, 35, ref caption, sizeof(int));
-            DwmSetWindowAttribute(handle, 36, ref text, sizeof(int));
-            DwmSetWindowAttribute(handle, 34, ref border, sizeof(int));
+            _ = DwmSetWindowAttribute(handle, 35, ref caption, sizeof(int));
+            _ = DwmSetWindowAttribute(handle, 36, ref text, sizeof(int));
+            _ = DwmSetWindowAttribute(handle, 34, ref border, sizeof(int));
         }
         catch
         {
@@ -624,7 +650,7 @@ internal static class DarkTitleBar
         try
         {
             int round = 2;
-            DwmSetWindowAttribute(handle, 33, ref round, sizeof(int));
+            _ = DwmSetWindowAttribute(handle, 33, ref round, sizeof(int));
         }
         catch
         {

@@ -39,6 +39,12 @@ internal static class PenInput
     private static extern uint GetWindowThreadProcessId(
         IntPtr hwnd, out uint processId);
 
+    // CA1838: StringBuilder marshalling is the documented GetWindowText
+    // pattern and this runs once per foreground check, not in a hot
+    // loop; a char buffer would add unsafe code for no measured gain.
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance",
+        "CA1838:Avoid StringBuilder parameters for P/Invokes",
+        Justification = "Documented GetWindowText pattern; not hot.")]
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(
         IntPtr hwnd, StringBuilder text, int maxCount);
@@ -63,7 +69,7 @@ internal static class PenInput
 
     private static ForegroundInfo Describe(IntPtr hwnd)
     {
-        GetWindowThreadProcessId(hwnd, out uint pid);
+        _ = GetWindowThreadProcessId(hwnd, out uint pid);
         string processName = "";
         try
         {
@@ -72,7 +78,7 @@ internal static class PenInput
         }
         catch { /* name is a block signal only */ }
         var title = new StringBuilder(512);
-        GetWindowText(hwnd, title, title.Capacity);
+        _ = GetWindowText(hwnd, title, title.Capacity);
         return new ForegroundInfo(
             hwnd, GetAncestor(hwnd, GaRoot),
             title.ToString(), processName,

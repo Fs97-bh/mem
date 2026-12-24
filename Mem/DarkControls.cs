@@ -16,6 +16,35 @@ namespace Mem;
 /// stays readable enabled, disabled, and checked. Group exclusivity
 /// is wired by the owner via <see cref="CheckedChanged"/>.
 /// </summary>
+
+/// <summary>
+/// 4.0.21 red-X fix: owner-drawn captions never paint with the
+/// control's Font instance directly. Interface-font changes replace
+/// fonts tree-wide and a replaced instance can still be referenced
+/// ambiently by a control built earlier (Control panel) — drawing
+/// with that disposed font threw ArgumentException in DrawString
+/// and WinForms painted red X boxes. Painting uses a cached,
+/// never-disposed font derived from the control font's spec, with
+/// a plain fallback if even reading the spec fails.
+/// </summary>
+internal static class DarkPaint
+{
+    public static Font SafeFont(Control control)
+    {
+        try
+        {
+            var font = control.Font;
+            if (PaintGeometry.IsValidFontSpec(font.Name, font.Size))
+                return PaintCache.Font(font.Name, font.Size, font.Style);
+        }
+        catch
+        {
+            // Disposed font: fall through to the fallback below.
+        }
+        return PaintCache.Font("Segoe UI", 10f);
+    }
+}
+
 internal sealed class DarkRadioButton : Control
 {
     private static Color Bg => Theme.Bg;
@@ -55,6 +84,8 @@ internal sealed class DarkRadioButton : Control
             if (_checked == value) return;
             _checked = value;
             Invalidate();
+            // Item 11: assistive tech hears the state change.
+            AccessibilityNotifyClients(AccessibleEvents.StateChange, -1);
             CheckedChanged?.Invoke(this, EventArgs.Empty);
         }
     }
@@ -66,7 +97,7 @@ internal sealed class DarkRadioButton : Control
         set
         {
             base.Text = value;
-            AccessibleName = value;
+            AccessibleName = value?.Replace("&", "");
             Invalidate();
             PerformLayout();
         }
@@ -75,9 +106,10 @@ internal sealed class DarkRadioButton : Control
     public override Size GetPreferredSize(Size proposedSize)
     {
         float dpi = DeviceDpi / 96f;
-        var text = TextRenderer.MeasureText(Text, Font);
+        var text = TextRenderer.MeasureText(Text.Replace("&", ""), DarkPaint.SafeFont(this));
         int width = (int)Math.Ceiling(14f * dpi + 6f * dpi) + text.Width + 4;
-        int height = Math.Max(text.Height + 6, (int)Math.Ceiling(22f * dpi));
+        // Item 13: WCAG 2.2 target floor is 24px.
+        int height = Math.Max(text.Height + 6, (int)Math.Ceiling(24f * dpi));
         return new Size(width, height);
     }
 
@@ -129,38 +161,56 @@ internal sealed class DarkRadioButton : Control
         base.OnKeyDown(e);
     }
 
+    // Item 11 — custom accessible object: the painted dot is state a
+    // screen reader cannot see, so Checked/Enabled are exposed here.
+    protected override AccessibleObject CreateAccessibilityInstance() =>
+        new RadioAccessibleObject(this);
+
+    private sealed class RadioAccessibleObject(DarkRadioButton owner)
+        : ControlAccessibleObject(owner)
+    {
+        public override AccessibleRole Role => AccessibleRole.RadioButton;
+        public override string? Name => owner.Text;
+        public override string? Value => owner.Checked ? "selected" : "not selected";
+        public override AccessibleStates State =>
+            base.State |
+            (owner.Checked ? AccessibleStates.Checked : AccessibleStates.None) |
+            (owner.Enabled ? AccessibleStates.None : AccessibleStates.Unavailable);
+        public override string? DefaultAction => "Select";
+        public override void DoDefaultAction()
+        {
+            if (owner.Enabled) owner.Checked = true;
+        }
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        using (var bg = new SolidBrush(BackColor))
-            g.FillRectangle(bg, ClientRectangle);
+        g.FillRectangle(PaintCache.Brush(BackColor), ClientRectangle);
 
         float dpi = DeviceDpi / 96f;
         float d = 14f * dpi;
         float cy = Height / 2f;
         var circle = new RectangleF(1f, cy - d / 2f, d, d);
-        using (var ring = new Pen(Enabled ? Ring : TextDisabled, 1.6f * dpi))
-            g.DrawEllipse(ring, circle);
+        g.DrawEllipse(PaintCache.Pen(Enabled ? Ring : TextDisabled, 1.6f * dpi),
+            circle);
         if (Checked)
         {
             float inner = d * 0.52f;
-            using var dot = new SolidBrush(Enabled ? Accent : TextDisabled);
-            g.FillEllipse(dot, circle.X + (d - inner) / 2f,
+            g.FillEllipse(PaintCache.Brush(Enabled ? Accent : TextDisabled),
+                circle.X + (d - inner) / 2f,
                 circle.Y + (d - inner) / 2f, inner, inner);
         }
 
-        var textRect = new RectangleF(d + 6f * dpi, 0,
-            Width - d - 6f * dpi, Height);
-        using var brush = new SolidBrush(Enabled ? TextMain : TextDisabled);
-        using var format = new StringFormat
-        {
-            Alignment = StringAlignment.Near,
-            LineAlignment = StringAlignment.Center,
-            FormatFlags = StringFormatFlags.NoWrap
-        };
-        g.DrawString(Text, Font, brush, textRect, format);
+        var (tx, ty, tw, th) =
+            PaintGeometry.RadioTextRect(Width, Height, dpi);
+        var caption = Text.Replace("&", "");
+        if (caption.Length > 0 && tw > 0 && th > 0)
+            g.DrawString(caption, DarkPaint.SafeFont(this),
+                PaintCache.Brush(Enabled ? TextMain : TextDisabled),
+                new RectangleF(tx, ty, tw, th), PaintCache.LeftCenter);
 
         if (Focused && ShowFocusCues)
             Theme.DrawFocus(g, ClientRectangle);
@@ -190,9 +240,26 @@ internal sealed class DarkButton : Button
                  ControlStyles.UserPaint, true);
     }
 
+    // Item 11: painted caption + disabled state, exposed explicitly.
+    protected override AccessibleObject CreateAccessibilityInstance() =>
+        new ButtonAccessibleObject(this);
+
+    private sealed class ButtonAccessibleObject(DarkButton owner)
+        : ControlAccessibleObject(owner)
+    {
+        public override AccessibleRole Role => AccessibleRole.PushButton;
+        public override string? Name =>
+            string.IsNullOrEmpty(owner.AccessibleName)
+                ? owner.Text.Replace("&", "")
+                : owner.AccessibleName;
+        public override AccessibleStates State =>
+            base.State |
+            (owner.Enabled ? AccessibleStates.None : AccessibleStates.Unavailable);
+    }
+
     public override Size GetPreferredSize(Size proposedSize)
     {
-        var text = TextRenderer.MeasureText(Text, Font);
+        var text = TextRenderer.MeasureText(Text.Replace("&", ""), DarkPaint.SafeFont(this));
         float dpi = DeviceDpi / 96f;
         // The preferred size must never be smaller than MinimumSize:
         // FlowLayoutPanel reserves a slot from the preferred size, but
@@ -220,19 +287,14 @@ internal sealed class DarkButton : Button
             ? (Theme.HighContrast ? Theme.Hover
                : ControlPaint.Light(BackColor, 0.25f))
             : BackColor;
-        using (var bg = new SolidBrush(back))
-            g.FillRectangle(bg, ClientRectangle);
-
-        using var brush = new SolidBrush(!Enabled ? TextDisabled
-            : hover && Theme.HighContrast ? Theme.TextOnHover : ForeColor);
-        using var format = new StringFormat
-        {
-            Alignment = StringAlignment.Center,
-            LineAlignment = StringAlignment.Center,
-            FormatFlags = StringFormatFlags.NoWrap,
-            Trimming = StringTrimming.EllipsisCharacter
-        };
-        g.DrawString(Text, Font, brush, ClientRectangle, format);
+        g.FillRectangle(PaintCache.Brush(back), ClientRectangle);
+        var caption = Text.Replace("&", "");
+        if (caption.Length > 0 && Width > 0 && Height > 0)
+            g.DrawString(caption, DarkPaint.SafeFont(this),
+                PaintCache.Brush(!Enabled ? TextDisabled
+                    : hover && Theme.HighContrast
+                        ? Theme.TextOnHover : ForeColor),
+                ClientRectangle, PaintCache.Centered);
 
         if (Focused && ShowFocusCues)
             Theme.DrawFocus(g, ClientRectangle);

@@ -29,7 +29,7 @@ internal sealed class MainForm : Form
     private static Color DotGray => Theme.DotGray;
     private static Color DotYellow => Theme.DotYellow;
     private static Color DotGreen => Theme.DotGreen;
-    public const string AppVersion = "4.0.17";
+    public const string AppVersion = "4.0.21";
 
     private const int HotkeyId = 1;
     private const int WmHotkey = 0x0312;
@@ -75,7 +75,7 @@ internal sealed class MainForm : Form
     private readonly Label _downloadFolderLabel = new();
     private readonly CheckBox _exportIncludeLog = new();
     private string? _downloadBalloonFolder;
-    private enum BalloonKind { None, Warning, Download, Audit, Session, Info }
+    private enum BalloonKind { None, Warning, Download, Audit, Session, Info, Notification }
     private BalloonKind _balloonKind = BalloonKind.None;
     private CoreWebView2Environment? _webEnv;
     private string? _runtimeVersion;
@@ -84,6 +84,15 @@ internal sealed class MainForm : Form
     private bool _lowMemoryMode;
     private bool _isActive;
     private int _confirmPending;
+    // FIFO confirm queue: one dialog at a time, in request order;
+    // drained (denied) when the control session ends.
+    private readonly Queue<(string Title, string Message, string Detail,
+        int Timeout, TaskCompletionSource<bool> Completion)> _confirmQueue = new();
+    private ConfirmDialog? _activeConfirm;
+    private bool _confirmShowing;
+    private Task? _webInitTask;
+    private DateTime _balloonShownAt = DateTime.MinValue;
+    private IntPtr _hotkeyHandle;
     private string? _lastLayoutKey;
     private string? _lastControlUiKey;
     private ControlState? _prevControlState;
@@ -99,6 +108,27 @@ internal sealed class MainForm : Form
     private readonly DarkButton _controlStopButton = new();
     private readonly TextBox _logBox = new();
     private readonly CheckBox _reduceConfirmations = new();
+    private readonly CheckBox _deferWebView = new();
+    private readonly CheckBox _passwordAutosave = new();
+    private readonly CheckBox _generalAutofill = new();
+    private readonly CheckBox _notificationsToTray = new();
+    private readonly CheckBox _enhancedSecurity = new();
+    private readonly CheckBox _crashMinidump = new();
+    // Item 12: polite live region for screen-reader announcements.
+    private readonly LiveAnnouncer _announcer = new();
+    // Item 28: Settings/Log panels build on first visit, not startup.
+    private bool _settingsBuilt;
+    private bool _logBuilt;
+    // Item 10: browser creation deferred while minimized to tray.
+    private bool _webDeferred;
+    private bool _shownOnce;
+    private bool _layoutPending;
+    private bool _webSuspended;
+    private int _activeDownloads;
+    private CoreWebView2Notification? _pendingNotification;
+    private bool _fullscreenActive;
+    private FormWindowState _preFullscreenState;
+    private bool _preFullscreenBarsHidden;
     private readonly CheckBox _alwaysOnTop = new();
     private readonly CheckBox _startWithWindows = new();
     private readonly Label _settingsInfo = new();
@@ -111,12 +141,12 @@ internal sealed class MainForm : Form
     private readonly DarkButton _tailscaleToggleButton = new();
     private readonly DarkButton _tailscaleRefreshButton = new();
     private readonly NotifyIcon _tray = new();
-    private readonly ToolStripMenuItem _trayBarsItem = new("Hide sidebar");
-    private readonly ToolStripMenuItem _trayEnableItem = new("Enable control");
-    private readonly ToolStripMenuItem _trayExtendItem = new("Extend +15 minutes");
-    private readonly ToolStripMenuItem _trayStopItem = new("Stop control now");
-    private readonly ToolStripMenuItem _trayAdminItem = new("Restart as administrator");
-    private readonly ToolStripMenuItem _trayTopItem = new("Always on top");
+    private readonly ToolStripMenuItem _trayBarsItem = new("Hide &sidebar");
+    private readonly ToolStripMenuItem _trayEnableItem = new("&Enable control");
+    private readonly ToolStripMenuItem _trayExtendItem = new("E&xtend +15 minutes");
+    private readonly ToolStripMenuItem _trayStopItem = new("&Stop control now");
+    private readonly ToolStripMenuItem _trayAdminItem = new("Restart as &administrator");
+    private readonly ToolStripMenuItem _trayTopItem = new("Always on &top");
     private readonly Dictionary<string, NavButton> _navButtons = new();
     private readonly ToolTip _navToolTip = new() { InitialDelay = 400 };
     private readonly System.Windows.Forms.Timer _uiTimer = new() { Interval = 500 };
@@ -201,6 +231,11 @@ internal sealed class MainForm : Form
 
         Controls.Add(_content);
         Controls.Add(_sideBar);
+        _announcer.Location = new Point(0, 0);
+        Controls.Add(_announcer);
+        _settingsStatus.TextChanged += (_, _) =>
+            _announcer.Announce(_settingsStatus.Text);
+        CrashLog.MinidumpEnabled = _settings.CrashMinidump;
 
         RestoreWindowState();
         AssignTabOrder();
@@ -233,9 +268,36 @@ internal sealed class MainForm : Form
         SystemEvents.SessionSwitch += OnSessionSwitch;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
-        Load += async (_, _) => await InitWebViewAsync();
+        Load += async (_, _) =>
+        {
+            // Item 10: starting minimized (autostart) need not spin up
+            // the whole browser until the owner actually opens Mem.
+            if (_startMinimized && _settings.DeferWebViewWhenMinimized)
+            {
+                _webDeferred = true;
+                _loadingLabel.Text =
+                    "Browser will start when this window is shown.";
+                _loadingStrip.Visible = true;
+                _loadingStrip.BringToFront();
+                return;
+            }
+            await InitWebViewAsync();
+        };
         Shown += (_, _) =>
         {
+            _shownOnce = true;
+            _lastLayoutKey = null;
+            ApplyResponsiveLayout();
+            // Startup clipping (owner screenshot): the first layout
+            // can run before the handle/DPI/font settle, and WebView2
+            // init resizes content afterwards. One deferred pass
+            // after first paint guarantees the brand row is whole.
+            BeginInvoke(() =>
+            {
+                _lastLayoutKey = null;
+                _sideBar.AutoScrollPosition = Point.Empty;
+                ApplyResponsiveLayout();
+            });
             DarkTitleBar.Apply(Handle);
             EnsureOnScreen();
             if (_startMinimized) Hide();
@@ -257,6 +319,30 @@ internal sealed class MainForm : Form
                 _saveTimer.Start();
             }
         };
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (!Visible) return;
+        // Deferred browser (item 10), deferred layout (item 26) and
+        // energy-suspended page (item 30) all wake on first show.
+        if (_webDeferred)
+        {
+            _webDeferred = false;
+            _ = InitWebViewAsync();
+        }
+        if (_layoutPending)
+        {
+            _layoutPending = false;
+            _lastLayoutKey = null;
+            ApplyResponsiveLayout();
+        }
+        if (_webSuspended && _webReady && _web.CoreWebView2 is { } core)
+        {
+            _webSuspended = false;
+            try { core.Resume(); } catch { /* already resumed */ }
+        }
     }
 
     /// <summary>Second launch asks the running copy to show itself.</summary>
@@ -466,12 +552,26 @@ internal sealed class MainForm : Form
 
     private void ApplyResponsiveLayout()
     {
+        // Item 26 — visibility gate: relayout while hidden in the tray
+        // is pure waste; remember and do it once on show. The first
+        // layout (before first show) still runs so bounds exist.
+        if (_shownOnce && !Visible)
+        {
+            _layoutPending = true;
+            LocalCounters.LayoutSkipped();
+            return;
+        }
         string layoutKey = $"{ClientSize.Width}x{ClientSize.Height}|{DeviceDpi}|" +
             $"{_settings.InterfaceFontSize}|{_settings.BarsHidden}|" +
             $"{_extendButton.Visible}|{_adminButton.Visible}|" +
             $"{_navButtons.GetValueOrDefault("Control")?.Countdown is not null}";
-        if (layoutKey == _lastLayoutKey) return;
+        if (layoutKey == _lastLayoutKey)
+        {
+            LocalCounters.LayoutSkipped();
+            return;
+        }
         _lastLayoutKey = layoutKey;
+        LocalCounters.LayoutPass();
         double width = ClientSize.Width * 96.0 / DeviceDpi;
         int tier = width >= 980 ? 0 : width >= 760 ? 1 : 2;
         double fontScale = _settings.InterfaceFontSize / 10.0;
@@ -480,11 +580,18 @@ internal sealed class MainForm : Form
 
         if (!_settings.BarsHidden)
         {
+            // 4.0.20: an AutoScroll panel keeps its scroll offset when
+            // children are repositioned; a stale offset (focus scroll
+            // from a previous size) clipped the brand row at the top.
+            // Always lay out from the top, then restore scroll only
+            // when content genuinely overflows.
+            _sideBar.SuspendLayout();
+            _sideBar.AutoScrollPosition = Point.Empty;
             var chat = _navButtons["Chat"];
             var control = _navButtons["Control"];
             var settings = _navButtons["Settings"];
             var log = _navButtons["Log"];
-            int margin = S(6), gap = S(6), top = S(10);
+            int margin = S(8), gap = S(6), top = S(14);
             int rowHeight = S(Math.Clamp(66 * fontScale, 66, 88));
             int actionHeight = S(Math.Clamp(48 * fontScale, 48, 64));
             int brandHeight = S(Math.Clamp(36 * fontScale, 36, 48));
@@ -515,9 +622,9 @@ internal sealed class MainForm : Form
                 _logoLabel.Visible = true;
                 _logoLabel.SetBounds(margin, y, brandHeight, brandHeight);
                 _titleLabel.Visible = true;
-                _titleLabel.Left = margin + brandHeight + S(8);
-                _titleLabel.Top = y + Math.Max(S(2),
-                    (brandHeight - _titleLabel.Height) / 2);
+                _titleLabel.SetBounds(margin + brandHeight + S(8), y,
+                    Math.Max(S(40), inner - brandHeight - S(8)), brandHeight);
+                _titleLabel.TextAlign = ContentAlignment.MiddleLeft;
                 y += brandHeight + gap;
                 _statusLabel.TextAlign = ContentAlignment.MiddleLeft;
                 _statusLabel.SetBounds(margin, y, inner, statusHeight);
@@ -614,6 +721,14 @@ internal sealed class MainForm : Form
             }
         }
 
+        if (!_settings.BarsHidden)
+        {
+            _sideBar.ResumeLayout(false);
+            _sideBar.PerformLayout();
+            if (_sideBar.AutoScrollMinSize.Height <= _sideBar.ClientSize.Height)
+                _sideBar.AutoScrollPosition = Point.Empty;
+            _sideBar.Invalidate(true);
+        }
         if (tierChanged)
         {
             DarkTitleBar.Apply(Handle);
@@ -621,7 +736,7 @@ internal sealed class MainForm : Form
         }
     }
 
-    private DarkButton MakeBarButton(string text, int width, Action onClick)
+    private static DarkButton MakeBarButton(string text, int width, Action onClick)
     {
         var b = new DarkButton();
         StyleBarButton(b, text, width);
@@ -801,8 +916,14 @@ internal sealed class MainForm : Form
         _loadingStrip.BringToFront();
 
         BuildControlPanel();
-        BuildLogPanel();
-        BuildSettingsPanel();
+        // Item 28: Log/Settings panels are built lazily on first
+        // visit (EnsurePanelBuilt); their empty hosts dock here now.
+        _logPanel.Dock = DockStyle.Fill;
+        _logPanel.BackColor = Bg;
+        _logPanel.Visible = false;
+        _settingsPanel.Dock = DockStyle.Fill;
+        _settingsPanel.BackColor = Bg;
+        _settingsPanel.Visible = false;
 
         _content.Controls.Add(_settingsPanel);
         _content.Controls.Add(_logPanel);
@@ -903,7 +1024,7 @@ internal sealed class MainForm : Form
         {
             var radio = new DarkRadioButton
             {
-                Text = $"{minutes[i]} minutes",
+                Text = $"&{minutes[i]} minutes",
                 Tag = minutes[i],
                 Checked = minutes[i] == 30,
                 ForeColor = TextMain,
@@ -938,16 +1059,16 @@ internal sealed class MainForm : Form
             durationRow.Controls.Add(radio);
         }
 
-        StyleBarButton(_enableButton, "Enable control", 170);
+        StyleBarButton(_enableButton, "&Enable control", 170);
         _enableButton.Font = new Font("Segoe UI", 11f, FontStyle.Bold);
         _enableButton.Margin = new Padding(0, 0, 12, 0);
         _enableButton.Click += (_, _) => EnableControl(SelectedMinutes());
 
-        StyleBarButton(_controlExtendButton, "Extend +15", 140);
+        StyleBarButton(_controlExtendButton, "E&xtend +15", 140);
         _controlExtendButton.Margin = new Padding(0, 0, 12, 0);
         _controlExtendButton.Click += (_, _) => ExtendWithFeedback();
 
-        StyleBarButton(_controlStopButton, "Stop now", 140);
+        StyleBarButton(_controlStopButton, "&Stop now", 140);
         _controlStopButton.Click += (_, _) => _bridge.Stop("stopped_locally");
 
         var sessionRow = ButtonRow();
@@ -985,7 +1106,7 @@ internal sealed class MainForm : Form
         _tailscaleLabel.Margin = new Padding(0, 0, 0, 8);
         _tailscaleLabel.Text = "Checking Tailscale…";
 
-        StyleBarButton(_tailscaleInstallButton, "Install Tailscale", 160);
+        StyleBarButton(_tailscaleInstallButton, "Install &Tailscale", 160);
         _tailscaleInstallButton.Margin = new Padding(0, 0, 12, 0);
         _tailscaleInstallButton.Visible = false;
         _tailscaleInstallButton.Click += (_, _) =>
@@ -996,12 +1117,12 @@ internal sealed class MainForm : Form
                 "When it finishes, sign in, then press Refresh.";
         };
 
-        StyleBarButton(_tailscaleToggleButton, "Start Tailscale", 160);
+        StyleBarButton(_tailscaleToggleButton, "Start &Tailscale", 160);
         _tailscaleToggleButton.Margin = new Padding(0, 0, 12, 0);
         _tailscaleToggleButton.Visible = false;
         _tailscaleToggleButton.Click += async (_, _) => await ToggleTailscaleAsync();
 
-        StyleBarButton(_tailscaleRefreshButton, "Refresh", 110);
+        StyleBarButton(_tailscaleRefreshButton, "&Refresh", 110);
         _tailscaleRefreshButton.Click += async (_, _) => await RefreshTailscaleAsync();
 
         var tailscaleRow = ButtonRow();
@@ -1040,17 +1161,17 @@ internal sealed class MainForm : Form
         _logBox.Anchor = AnchorStyles.Top | AnchorStyles.Bottom |
                          AnchorStyles.Left | AnchorStyles.Right;
 
-        var refresh = MakeBarButton("Refresh", 110, () => RefreshLog(force: true));
+        var refresh = MakeBarButton("&Refresh", 110, () => RefreshLog(force: true));
         refresh.Location = new Point(36, 536);
         refresh.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
 
-        var export = MakeBarButton("Export log", 130, ExportLog);
+        var export = MakeBarButton("Export &log", 130, ExportLog);
         export.Location = new Point(158, 536);
         export.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
 
         var filterLabel = new Label
         {
-            Text = "Filter:",
+            Text = "&Filter:",
             ForeColor = TextMain,
             AutoSize = true,
             Location = new Point(36, 52),
@@ -1096,7 +1217,7 @@ internal sealed class MainForm : Form
         };
 
         _reduceConfirmations.Text =
-            "Reduce confirmations (ask once per control session)";
+            "&Reduce confirmations (ask once per control session)";
         _reduceConfirmations.Checked = _settings.ReduceConfirmations;
         StyleCheckBox(_reduceConfirmations);
         _reduceConfirmations.CheckedChanged += (_, _) =>
@@ -1105,7 +1226,7 @@ internal sealed class MainForm : Form
             _settings.Save();
         };
 
-        _alwaysOnTop.Text = "Always on top";
+        _alwaysOnTop.Text = "Always on &top";
         _alwaysOnTop.Checked = _settings.AlwaysOnTop;
         StyleCheckBox(_alwaysOnTop);
         _alwaysOnTop.CheckedChanged += (_, _) =>
@@ -1117,7 +1238,7 @@ internal sealed class MainForm : Form
         };
 
         _startWithWindows.Text =
-            "Start with Windows (minimized to tray, control off)";
+            "Start with &Windows (minimized to tray, control off)";
         _startWithWindows.Checked = _settings.StartWithWindows;
         StyleCheckBox(_startWithWindows);
         _startWithWindows.CheckedChanged += (_, _) =>
@@ -1127,10 +1248,83 @@ internal sealed class MainForm : Form
             ApplyStartWithWindows();
         };
 
+        // Items 10/31/32/35/46 — explicit policy toggles. Each saves
+        // immediately; browser ones apply to the live profile where
+        // WebView2 allows it, otherwise on next browser start.
+        void WireToggle(CheckBox box, string text, bool value,
+            Action<bool> apply)
+        {
+            box.Text = text;
+            box.Checked = value;
+            StyleCheckBox(box);
+            box.CheckedChanged += (_, _) =>
+            {
+                apply(box.Checked);
+                _settings.Save();
+            };
+        }
+        WireToggle(_deferWebView, MemStrings.SettingsDeferWebView,
+            _settings.DeferWebViewWhenMinimized,
+            v => _settings.DeferWebViewWhenMinimized = v);
+        WireToggle(_passwordAutosave, MemStrings.SettingsPasswordAutosave,
+            _settings.PasswordAutosave, v =>
+            {
+                _settings.PasswordAutosave = v;
+                ApplyBrowserPolicyToLiveProfile();
+                if (!v) _ = ClearBrowsingDataKindsAsync(
+                    CoreWebView2BrowsingDataKinds.PasswordAutosave,
+                    "Saved passwords cleared.");
+            });
+        WireToggle(_generalAutofill, MemStrings.SettingsGeneralAutofill,
+            _settings.GeneralAutofill, v =>
+            {
+                _settings.GeneralAutofill = v;
+                ApplyBrowserPolicyToLiveProfile();
+                if (!v) _ = ClearBrowsingDataKindsAsync(
+                    CoreWebView2BrowsingDataKinds.GeneralAutofill,
+                    "Saved autofill data cleared.");
+            });
+        WireToggle(_notificationsToTray, MemStrings.SettingsNotifications,
+            _settings.NotificationsToTray,
+            v => _settings.NotificationsToTray = v);
+        WireToggle(_enhancedSecurity, MemStrings.SettingsEnhancedSecurity,
+            _settings.EnhancedSecurityMode, v =>
+            {
+                _settings.EnhancedSecurityMode = v;
+                ApplyBrowserPolicyToLiveProfile();
+                _settingsStatus.Text = v
+                    ? "Enhanced security on (strict tracking prevention). " +
+                      "Fully applies when the browser restarts."
+                    : "Enhanced security off.";
+            });
+        _crashMinidump.Text = MemStrings.SettingsMinidump;
+        _crashMinidump.Checked = _settings.CrashMinidump;
+        StyleCheckBox(_crashMinidump);
+        _crashMinidump.CheckedChanged += (_, _) =>
+        {
+            // Item 46 privacy gate: enabling asks first, default No,
+            // Enter never enables it.
+            if (_crashMinidump.Checked && !_settings.CrashMinidump &&
+                MessageBox.Show(
+                    "A crash minidump can contain parts of Mem's memory, " +
+                    "which may include page content. It stays on this PC " +
+                    "and is deleted after 30 days.\r\n\r\nEnable it?",
+                    "Mem — Crash minidump", MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            {
+                _crashMinidump.Checked = false;
+                return;
+            }
+            _settings.CrashMinidump = _crashMinidump.Checked;
+            CrashLog.MinidumpEnabled = _settings.CrashMinidump;
+            _settings.Save();
+        };
+
         var fontRow = new FlowLayoutPanel
         {
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            WrapContents = true,
             AutoSize = true,
             Margin = new Padding(0, 14, 0, 4)
         };
@@ -1154,7 +1348,7 @@ internal sealed class MainForm : Form
         var zoomRow = new FlowLayoutPanel
         {
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            WrapContents = true,
             AutoSize = true,
             Margin = new Padding(0, 10, 0, 4)
         };
@@ -1176,17 +1370,33 @@ internal sealed class MainForm : Form
         var actionRow = new FlowLayoutPanel
         {
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            WrapContents = true,
             AutoSize = true,
             Margin = new Padding(0, 10, 0, 4)
         };
-        var clearCache = MakeBarButton("Clear browser cache", 190,
+        var clearCache = MakeBarButton("Clear browser &cache", 190,
             async () => await ClearCacheAsync());
         clearCache.Margin = new Padding(0, 0, 10, 0);
         actionRow.Controls.Add(clearCache);
+        // Item 39 — graded clearing, each step confirmed locally:
+        // site data keeps sign-in, sign-out drops cookies, profile
+        // reset removes everything the browser stored.
+        var clearSite = MakeBarButton("Clear &site data…", 170,
+            async () => await ClearSiteDataAsync());
+        var signOut = MakeBarButton("Si&gn out of muse.ai…", 210,
+            async () => await SignOutAsync());
+        var resetProfile = MakeBarButton("Reset browser p&rofile…", 220,
+            async () => await ResetBrowserProfileAsync());
+        var diagnostics = MakeBarButton("Create diagnostics &bundle", 240,
+            CreateDiagnosticsBundle);
+        foreach (var b in new[] { clearSite, signOut, resetProfile, diagnostics })
+        {
+            b.Margin = new Padding(0, 0, 10, 0);
+            actionRow.Controls.Add(b);
+        }
         if (!IsAdministrator)
         {
-            var admin = MakeBarButton("Restart as administrator", 220,
+            var admin = MakeBarButton("Restart as &administrator", 220,
                 RestartAsAdministrator);
             actionRow.Controls.Add(admin);
         }
@@ -1212,11 +1422,11 @@ internal sealed class MainForm : Form
             AutoSize = true,
             Margin = new Padding(0, 4, 0, 4)
         };
-        var chooseFolder = MakeBarButton("Choose download folder", 210,
+        var chooseFolder = MakeBarButton("Choose download &folder", 210,
             ChooseDownloadFolder);
-        var openFolder = MakeBarButton("Open folder", 130,
+        var openFolder = MakeBarButton("&Open folder", 130,
             () => OpenFolder(_settings.EffectiveDownloadFolder));
-        var resetFolder = MakeBarButton("Use Downloads", 150, () =>
+        var resetFolder = MakeBarButton("Use &Downloads", 150, () =>
         {
             _settings.DownloadFolder = null;
             _settings.Save();
@@ -1228,7 +1438,7 @@ internal sealed class MainForm : Form
             downloadRow.Controls.Add(b);
         }
 
-        _exportIncludeLog.Text = "Include audit log in settings export";
+        _exportIncludeLog.Text = "Include audit &log in settings export";
         StyleCheckBox(_exportIncludeLog);
         var backupRow = new FlowLayoutPanel
         {
@@ -1237,9 +1447,9 @@ internal sealed class MainForm : Form
             AutoSize = true,
             Margin = new Padding(0, 4, 0, 4)
         };
-        var exportSettings = MakeBarButton("Export settings", 170,
+        var exportSettings = MakeBarButton("&Export settings", 170,
             ExportSettings);
-        var importSettings = MakeBarButton("Import settings", 170,
+        var importSettings = MakeBarButton("&Import settings", 170,
             ImportSettings);
         foreach (var b in new[] { exportSettings, importSettings })
         {
@@ -1260,13 +1470,17 @@ internal sealed class MainForm : Form
         flow.Controls.AddRange(new Control[]
         {
             title, _reduceConfirmations, _alwaysOnTop, _startWithWindows,
+            _deferWebView, _passwordAutosave, _generalAutofill,
+            _notificationsToTray, _enhancedSecurity, _crashMinidump,
             fontRow, zoomRow, actionRow, versionLabel,
             _downloadFolderLabel, downloadRow,
             _exportIncludeLog, backupRow,
             _settingsStatus, _settingsInfo
         });
         WireWrapWidth(flow, _reduceConfirmations, _alwaysOnTop,
-            _startWithWindows, _downloadFolderLabel, _exportIncludeLog,
+            _startWithWindows, _deferWebView, _passwordAutosave,
+            _generalAutofill, _notificationsToTray, _enhancedSecurity,
+            _crashMinidump, _downloadFolderLabel, _exportIncludeLog,
             _settingsStatus, _settingsInfo);
         _settingsPanel.Controls.Add(flow);
     }
@@ -1276,6 +1490,8 @@ internal sealed class MainForm : Form
         check.Font = new Font("Segoe UI Semibold", 10f);
         check.ForeColor = TextMain;
         check.AutoSize = true;
+        // Item 13: full-row target at least 24px tall (WCAG 2.2).
+        check.MinimumSize = new Size(0, 24);
         check.Margin = new Padding(0, 4, 0, 4);
         check.Cursor = Cursors.Hand;
     }
@@ -1283,12 +1499,12 @@ internal sealed class MainForm : Form
     private void BuildTray()
     {
         var menu = new ContextMenuStrip();
-        var showHide = new ToolStripMenuItem("Show / Hide");
+        var showHide = new ToolStripMenuItem("&Show / Hide");
         showHide.Click += (_, _) => ToggleWindow();
 
         foreach (int minutes in new[] { 15, 30, 60 })
         {
-            var item = new ToolStripMenuItem($"{minutes} minutes");
+            var item = new ToolStripMenuItem($"&{minutes} minutes");
             int captured = minutes;
             item.Click += (_, _) => EnableControl(captured);
             _trayEnableItem.DropDownItems.Add(item);
@@ -1303,11 +1519,17 @@ internal sealed class MainForm : Form
         _trayTopItem.Checked = _settings.AlwaysOnTop;
         _trayTopItem.Click += (_, _) =>
         {
-            _alwaysOnTop.Checked = _trayTopItem.Checked;
+            // Settings panel may not be built yet (item 28): write the
+            // setting directly, then sync the checkbox if it exists.
+            _settings.AlwaysOnTop = _trayTopItem.Checked;
+            _settings.Save();
+            TopMost = _settings.AlwaysOnTop;
+            if (_settingsBuilt)
+                _alwaysOnTop.Checked = _settings.AlwaysOnTop;
         };
         _trayAdminItem.Visible = !IsAdministrator;
         _trayAdminItem.Click += (_, _) => RestartAsAdministrator();
-        var exit = new ToolStripMenuItem("Exit");
+        var exit = new ToolStripMenuItem("E&xit");
         exit.Click += (_, _) => { _reallyExit = true; Close(); };
 
         var menuRenderer = new DarkMenuRenderer();
@@ -1344,6 +1566,10 @@ internal sealed class MainForm : Form
         _tray.DoubleClick += (_, _) => ToggleWindow();
         _tray.BalloonTipClosed += (_, _) =>
         {
+            // A close arriving right after a new balloon was shown
+            // belongs to the replaced balloon, not the current one.
+            if (DateTime.UtcNow - _balloonShownAt < TimeSpan.FromMilliseconds(600))
+                return;
             // Identity matters: closing one balloon must not clear
             // another balloon's pending click action.
             if (_balloonKind == BalloonKind.Warning)
@@ -1371,6 +1597,12 @@ internal sealed class MainForm : Form
                 case BalloonKind.Session:
                     ShowFromSecondInstance();
                     break;
+                case BalloonKind.Notification:
+                    ShowFromSecondInstance();
+                    try { _pendingNotification?.ReportClicked(); }
+                    catch { /* notification already gone */ }
+                    _pendingNotification = null;
+                    break;
             }
         };
     }
@@ -1383,8 +1615,37 @@ internal sealed class MainForm : Form
         _trayStopItem.Enabled = active;
     }
 
-    private void ShowSection(string name)
+    private void EnsurePanelBuilt(string name)
     {
+        bool built = false;
+        if (name == "Log" && !_logBuilt)
+        {
+            _logBuilt = true;
+            // Base font 10pt: ApplyInterfaceFont scales from the
+            // designed size, so a lazily built panel must not inherit
+            // the already-scaled form font or it would scale twice.
+            _logPanel.Font = new Font("Segoe UI", 10f);
+            BuildLogPanel();
+            built = true;
+        }
+        if (name == "Settings" && !_settingsBuilt)
+        {
+            _settingsBuilt = true;
+            _settingsPanel.Font = new Font("Segoe UI", 10f);
+            BuildSettingsPanel();
+            built = true;
+        }
+        if (built)
+        {
+            AssignTabOrder();
+            ApplyTheme();
+            ApplyInterfaceFont();
+        }
+    }
+
+    private void ShowSection(string name, bool focusFirst = false)
+    {
+        EnsurePanelBuilt(name);
         _section = name;
         foreach (var (key, btn) in _navButtons)
         {
@@ -1404,6 +1665,21 @@ internal sealed class MainForm : Form
             RefreshControlUi();
             _ = RefreshTailscaleAsync();
         }
+        // Item 16 — keyboard navigation lands focus inside the panel
+        // it opened; mouse navigation leaves focus where the click was.
+        if (focusFirst)
+        {
+            Control? target = name switch
+            {
+                "Chat" => _web,
+                "Control" => _enableButton.Visible
+                    ? _enableButton : _controlStopButton,
+                "Log" => _logFilter,
+                "Settings" => _reduceConfirmations,
+                _ => null
+            };
+            target?.Focus();
+        }
     }
 
 
@@ -1411,6 +1687,7 @@ internal sealed class MainForm : Form
         ToolTipIcon icon)
     {
         _balloonKind = kind;
+        _balloonShownAt = DateTime.UtcNow;
         _tray.ShowBalloonTip(timeoutMs, "Mem", text, icon);
     }
 
@@ -1551,6 +1828,7 @@ internal sealed class MainForm : Form
     private async Task RecreateWebViewAsync()
     {
         var old = _web;
+        _webInitTask = null;
         _webReady = false;
         _webProcessFailed = false;
         _chatHost.Controls.Remove(old);
@@ -1597,8 +1875,12 @@ internal sealed class MainForm : Form
     private void ApplyInterfaceFont()
     {
         float scale = (float)(_settings.InterfaceFontSize / 10.0);
-        var oldFonts = _ownedFonts;
-        _ownedFonts = new List<Font>();
+        // 4.0.21: replaced UI fonts are NOT disposed here. Ambient
+        // inheritance means a control built earlier (or a dialog
+        // created later) can still reference a replaced instance;
+        // disposing it made owner-drawn captions throw in
+        // DrawString and paint as red X boxes. Fonts accumulate in
+        // _ownedFonts and are disposed once, at real exit.
         Font = TrackFont(new Font("Segoe UI", (float)_settings.InterfaceFontSize));
         ApplyFontRecursive(this, scale);
         if (_tray.ContextMenuStrip is not null)
@@ -1608,7 +1890,6 @@ internal sealed class MainForm : Form
             _tray.ContextMenuStrip.Font = menuFont;
             _trayEnableItem.DropDown.Font = menuFont;
         }
-        foreach (var old in oldFonts) old.Dispose();
         // Keep the Settings row labels vertically centred on the
         // uniform 36-design-px button height at any interface font.
         int buttonHeight = (int)Math.Ceiling(36f * DeviceDpi / 96f);
@@ -1677,8 +1958,14 @@ internal sealed class MainForm : Form
             "Clearing the cache removes only cached files; cookies and your " +
             "muse.ai sign-in are kept.\r\n\r\n" +
             $"WebView2 Runtime: {_runtimeVersion ?? "not detected yet"}\r\n" +
+            $"Browser processes: {WebProcessCount()}\r\n" +
             $"Data folder: {AppSettings.DataDir}\r\n" +
-            $"Audit log: {_audit.FilePath}";
+            $"Audit log: {_audit.FilePath}\r\n" +
+            $"Run id: {CrashLog.CorrelationId}" +
+            (AppSettings.FutureSchemaDetected
+                ? "\r\nWarning: settings on disk came from a newer Mem; " +
+                  "this copy runs on defaults and will not overwrite them."
+                : "");
     }
 
     // ---------- settings backup / downloads folder ----------
@@ -1726,29 +2013,23 @@ internal sealed class MainForm : Form
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         try
         {
-            var payload = new Dictionary<string, object?>
-            {
-                ["app"] = "Mem",
-                ["version"] = AppVersion,
-                ["exportedAt"] = DateTimeOffset.Now.ToString("o"),
-                ["settings"] = _settings
-            };
+            List<string>? auditLines = null;
             if (_exportIncludeLog.Checked)
             {
-                var lines = new List<string>();
+                auditLines = new List<string>();
                 foreach (string name in new[]
                          { "audit-log.old.jsonl", "audit-log.jsonl" })
                 {
                     string path = Path.Combine(AppSettings.DataDir, name);
                     if (File.Exists(path))
-                        lines.AddRange(File.ReadAllLines(path));
+                        auditLines.AddRange(File.ReadAllLines(path));
                 }
-                payload["auditLog"] = lines;
             }
+            var payload = new SettingsExport("Mem", AppVersion,
+                DateTimeOffset.Now.ToString("o"), _settings, auditLines);
             File.WriteAllText(dialog.FileName,
                 System.Text.Json.JsonSerializer.Serialize(payload,
-                    new System.Text.Json.JsonSerializerOptions
-                        { WriteIndented = true }));
+                    MemJsonContext.Default.SettingsExport));
             _settingsStatus.Text = "Settings exported (no secrets included).";
         }
         catch (Exception ex)
@@ -1813,11 +2094,16 @@ internal sealed class MainForm : Form
                             "That file does not look like Mem settings.");
                     settingsJson = json;
                 }
-                imported = System.Text.Json.JsonSerializer
-                    .Deserialize<AppSettings>(settingsJson);
+                imported = System.Text.Json.JsonSerializer.Deserialize(
+                    settingsJson, MemJsonContext.Default.AppSettings);
             }
             if (imported is null)
                 throw new InvalidDataException("No settings found in that file.");
+            if (imported.SchemaVersion > AppSettings.CurrentSchemaVersion)
+                throw new InvalidDataException(
+                    "Those settings came from a newer Mem version and " +
+                    "cannot be imported into this one.");
+            imported.Migrate();
             imported.Normalize();
 
             // Show exactly what would change and ask first — importing
@@ -1844,11 +2130,22 @@ internal sealed class MainForm : Form
                     prop.SetValue(_settings, prop.GetValue(imported));
             }
             _settings.Save();
-            _reduceConfirmations.Checked = _settings.ReduceConfirmations;
-            _alwaysOnTop.Checked = _settings.AlwaysOnTop;
+            if (_settingsBuilt)
+            {
+                _reduceConfirmations.Checked = _settings.ReduceConfirmations;
+                _alwaysOnTop.Checked = _settings.AlwaysOnTop;
+                _startWithWindows.Checked = _settings.StartWithWindows;
+                _deferWebView.Checked = _settings.DeferWebViewWhenMinimized;
+                _passwordAutosave.Checked = _settings.PasswordAutosave;
+                _generalAutofill.Checked = _settings.GeneralAutofill;
+                _notificationsToTray.Checked = _settings.NotificationsToTray;
+                _enhancedSecurity.Checked = _settings.EnhancedSecurityMode;
+                _crashMinidump.Checked = _settings.CrashMinidump;
+            }
             TopMost = _settings.AlwaysOnTop;
             _trayTopItem.Checked = _settings.AlwaysOnTop;
-            _startWithWindows.Checked = _settings.StartWithWindows;
+            CrashLog.MinidumpEnabled = _settings.CrashMinidump;
+            ApplyBrowserPolicyToLiveProfile();
             ApplyStartWithWindows();
             ApplyBarsVisibility();
             ApplyInterfaceFont();
@@ -1876,8 +2173,8 @@ internal sealed class MainForm : Form
         _tailscaleInstallButton.Visible = !status.Installed;
         _tailscaleToggleButton.Visible = status.Installed;
         _tailscaleToggleButton.Text = _tailscaleRunning
-            ? "Stop Tailscale"
-            : "Start Tailscale";
+            ? "Stop &Tailscale"
+            : "Start &Tailscale";
         _tailscaleLabel.Text = !status.Installed
             ? "Tailscale is not installed. Control needs it to reach this PC.\r\n" +
               "Install it from the official source, sign in, then press Refresh."
@@ -1989,6 +2286,175 @@ internal sealed class MainForm : Form
         catch (Exception ex)
         {
             _settingsStatus.Text = $"Could not clear cache: {ex.Message}";
+        }
+    }
+
+    // ---------- graded browser-data clearing (item 39) ----------
+
+    private async Task ClearBrowsingDataKindsAsync(
+        CoreWebView2BrowsingDataKinds kinds, string doneMessage)
+    {
+        if (!_webReady || _web.CoreWebView2 is null) return;
+        try
+        {
+            await _web.CoreWebView2.Profile.ClearBrowsingDataAsync(kinds);
+            _settingsStatus.Text = doneMessage;
+        }
+        catch (Exception ex)
+        {
+            _settingsStatus.Text = $"Could not clear data: {ex.Message}";
+        }
+    }
+
+    private async Task<bool> ConfirmClearAsync(string title, string body)
+    {
+        if (!_webReady || _web.CoreWebView2 is null)
+        {
+            _settingsStatus.Text =
+                "Browser is still starting; try again in a moment.";
+            return false;
+        }
+        // Local confirmation, Deny-focused, Enter never approves.
+        return await ShowConfirmAsync(title, body,
+            "This cannot be undone.", timeoutSeconds: 60);
+    }
+
+    private async Task ClearSiteDataAsync()
+    {
+        if (!await ConfirmClearAsync("Clear site data?",
+                "Removes cached files and site storage (local storage, " +
+                "IndexedDB, service workers). Cookies and your muse.ai " +
+                "sign-in are kept."))
+            return;
+        await ClearBrowsingDataKindsAsync(
+            CoreWebView2BrowsingDataKinds.DiskCache |
+            CoreWebView2BrowsingDataKinds.CacheStorage |
+            CoreWebView2BrowsingDataKinds.AllDomStorage |
+            CoreWebView2BrowsingDataKinds.ServiceWorkers |
+            CoreWebView2BrowsingDataKinds.FileSystems,
+            "Site data cleared. Sign-in kept.");
+        _audit.Write("site_data_cleared");
+    }
+
+    private async Task SignOutAsync()
+    {
+        if (!await ConfirmClearAsync("Sign out of muse.ai?",
+                "Removes cookies and site data, so muse.ai will ask " +
+                "you to sign in again."))
+            return;
+        await ClearBrowsingDataKindsAsync(
+            CoreWebView2BrowsingDataKinds.Cookies |
+            CoreWebView2BrowsingDataKinds.AllSite,
+            "Signed out. Reloading muse.ai…");
+        _audit.Write("browser_signed_out");
+        if (_webReady && _web.CoreWebView2 is not null)
+            _web.CoreWebView2.Navigate("https://muse.ai");
+    }
+
+    private async Task ResetBrowserProfileAsync()
+    {
+        if (!await ConfirmClearAsync("Reset browser profile?",
+                "Removes everything the embedded browser stored: " +
+                "cookies, site data, cache, saved passwords and " +
+                "autofill, and site permissions. Mem settings and the " +
+                "audit log are not touched."))
+            return;
+        await ClearBrowsingDataKindsAsync(
+            CoreWebView2BrowsingDataKinds.AllProfile,
+            "Browser profile reset. Reloading muse.ai…");
+        _audit.Write("browser_profile_reset");
+        if (_webReady && _web.CoreWebView2 is not null)
+            _web.CoreWebView2.Navigate("https://muse.ai");
+    }
+
+    // ---------- diagnostics + WebView2 processes (items 38/42) ----------
+
+    private int WebProcessCount()
+    {
+        try
+        {
+            return _webEnv?.GetProcessInfos().Count ?? 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>Item 38 — live WebView2 process inventory for the
+    /// diagnostics bundle: kind + pid only, no page content.</summary>
+    private string WebProcessSummary()
+    {
+        try
+        {
+            if (_webEnv is null) return "(browser not started)";
+            var lines = _webEnv.GetProcessInfos()
+                .Select(info => $"  {info.Kind}: pid {info.ProcessId}")
+                .ToList();
+            return lines.Count > 0
+                ? string.Join("\r\n", lines)
+                : "(no browser processes)";
+        }
+        catch (Exception ex)
+        {
+            return $"(unavailable: {ex.GetType().Name})";
+        }
+    }
+
+    private void CreateDiagnosticsBundle()
+    {
+        try
+        {
+            string path = DiagnosticsBundle.Create(_settings, _audit,
+                _runtimeVersion, WebProcessSummary(),
+                TargetSizeAudit.Audit(this));
+            _settingsStatus.Text =
+                $"{MemStrings.DiagnosticsCreated}\r\n{path}";
+            _audit.Write("diagnostics_bundle_created");
+        }
+        catch (Exception ex)
+        {
+            _settingsStatus.Text =
+                $"Could not create diagnostics bundle: {ex.Message}";
+        }
+    }
+
+    private async Task SuspendWebAsync()
+    {
+        try
+        {
+            if (_webReady && _web.CoreWebView2 is { } core &&
+                await core.TrySuspendAsync())
+                _webSuspended = true;
+        }
+        catch
+        {
+            // Suspend is an optimisation; failure keeps the page live.
+        }
+    }
+
+    /// <summary>Applies the password/autofill/tracking policy (items
+    /// 31/32) to the already-running profile when toggles change.</summary>
+    private void ApplyBrowserPolicyToLiveProfile()
+    {
+        if (!_webReady || _web.CoreWebView2 is null) return;
+        try
+        {
+            var core = _web.CoreWebView2;
+            core.Settings.IsPasswordAutosaveEnabled = _settings.PasswordAutosave;
+            core.Settings.IsGeneralAutofillEnabled = _settings.GeneralAutofill;
+            core.Profile.IsPasswordAutosaveEnabled = _settings.PasswordAutosave;
+            core.Profile.IsGeneralAutofillEnabled = _settings.GeneralAutofill;
+            core.Profile.PreferredTrackingPreventionLevel =
+                _settings.EnhancedSecurityMode
+                    ? CoreWebView2TrackingPreventionLevel.Strict
+                    : CoreWebView2TrackingPreventionLevel.Balanced;
+            core.Settings.IsReputationCheckingRequired =
+                _settings.EnhancedSecurityMode;
+        }
+        catch
+        {
+            // Older runtime: policy applies at next browser start.
         }
     }
 
@@ -2105,6 +2571,17 @@ internal sealed class MainForm : Form
                 }
                 catch { /* older runtime: keep normal level */ }
             }
+            // Item 30 — energy mode: hidden 5+ minutes with no audio
+            // and no download suspends the page entirely; showing the
+            // window resumes it (OnVisibleChanged). The control bridge
+            // does not depend on the page and is unaffected.
+            if (!_webSuspended && _activeDownloads == 0 &&
+                DateTime.UtcNow - _hiddenSince > TimeSpan.FromMinutes(5) &&
+                !_web.CoreWebView2.IsDocumentPlayingAudio &&
+                !_web.CoreWebView2.IsSuspended)
+            {
+                _ = SuspendWebAsync();
+            }
         }
         else
         {
@@ -2120,7 +2597,7 @@ internal sealed class MainForm : Form
                 catch { /* ignore */ }
             }
         }
-        if (_section == "Log" && ++_logRefreshTick >= 4)
+        if (Visible && _section == "Log" && ++_logRefreshTick >= 4)
         {
             _logRefreshTick = 0;
             RefreshLog();
@@ -2140,8 +2617,18 @@ internal sealed class MainForm : Form
         if (_prevControlState is { } prev && prev != ControlState.Off &&
             state == ControlState.Off)
         {
+            DrainConfirmQueue();
             ShowBalloon(BalloonKind.Session, 5000,
                 "Control session ended. No port is open.", ToolTipIcon.Info);
+        }
+        if (_prevControlState is { } previous && previous != state)
+        {
+            _announcer.Announce(state switch
+            {
+                ControlState.Off => MemStrings.ControlOff,
+                ControlState.Waiting => MemStrings.ControlWaiting,
+                _ => MemStrings.ControlOn
+            });
         }
         _prevControlState = state;
         string uiKey = $"{state}|{countdown}|{_layoutTier}|{_audit.Healthy}|" +
@@ -2245,46 +2732,66 @@ internal sealed class MainForm : Form
     private Task<bool> ShowConfirmAsync(
         string title, string message, string detail, int timeoutSeconds)
     {
-        var completion = new TaskCompletionSource<bool>();
-        int queuePosition = Interlocked.Increment(ref _confirmPending);
-        void Show()
-        {
-            try
-            {
-                using var dialog = new ConfirmDialog(title, message, detail,
-                    timeoutSeconds, _settings.InterfaceFontSize,
-                    queuePosition,
-                    () => _bridge.Stop("stopped_from_confirm_dialog"));
-                dialog.ShowDialog(Visible ? this : null);
-                completion.TrySetResult(dialog.Allowed);
-            }
-            catch
-            {
-                completion.TrySetResult(false);
-            }
-            finally
-            {
-                Interlocked.Decrement(ref _confirmPending);
-            }
-        }
-        try
+        var completion = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        void Enqueue()
         {
             if (IsDisposed || !IsHandleCreated)
             {
-                Interlocked.Decrement(ref _confirmPending);
                 completion.TrySetResult(false);
+                return;
             }
-            else if (InvokeRequired)
-                BeginInvoke(Show);
-            else
-                Show();
+            _confirmQueue.Enqueue((title, message, detail,
+                timeoutSeconds, completion));
+            Interlocked.Increment(ref _confirmPending);
+            PumpConfirmQueue();
         }
-        catch
+        try
         {
-            Interlocked.Decrement(ref _confirmPending);
-            completion.TrySetResult(false);
+            if (InvokeRequired) BeginInvoke(Enqueue);
+            else Enqueue();
         }
+        catch { completion.TrySetResult(false); }
         return completion.Task;
+    }
+
+    private void PumpConfirmQueue()
+    {
+        if (_confirmShowing || _confirmQueue.Count == 0) return;
+        _confirmShowing = true;
+        var (title, message, detail, timeout, completion) =
+            _confirmQueue.Dequeue();
+        int queuePosition = _confirmPending;
+        try
+        {
+            using var dialog = new ConfirmDialog(title, message, detail,
+                timeout, _settings.InterfaceFontSize, queuePosition,
+                () => _bridge.Stop("stopped_from_confirm_dialog"));
+            _activeConfirm = dialog;
+            dialog.ShowDialog(Visible ? this : null);
+            completion.TrySetResult(dialog.Allowed);
+        }
+        catch { completion.TrySetResult(false); }
+        finally
+        {
+            _activeConfirm = null;
+            _confirmShowing = false;
+            Interlocked.Decrement(ref _confirmPending);
+        }
+        PumpConfirmQueue();
+    }
+
+    /// <summary>Session end: queued requests are denied without
+    /// showing, and the open dialog (if any) closes as denied.</summary>
+    private void DrainConfirmQueue()
+    {
+        while (_confirmQueue.Count > 0)
+        {
+            var item = _confirmQueue.Dequeue();
+            Interlocked.Decrement(ref _confirmPending);
+            item.Completion.TrySetResult(false);
+        }
+        _activeConfirm?.CloseAsDenied();
     }
 
     // ---------- window state ----------
@@ -2385,10 +2892,12 @@ internal sealed class MainForm : Form
         _bridge.Dispose();
         _cursorOverlay?.Dispose();
         _uiTimer.Dispose();
-        UnregisterHotKey(Handle, HotkeyId);
+        if (_hotkeyRegistered) UnregisterHotKey(_hotkeyHandle, HotkeyId);
         _tray.Visible = false;
         _tray.Dispose();
         _navToolTip.Dispose();
+        foreach (var font in _ownedFonts) font.Dispose();
+        _ownedFonts.Clear();
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -2397,10 +2906,16 @@ internal sealed class MainForm : Form
         DarkTitleBar.Apply(Handle);
         // Global Ctrl+Shift+M. If another app owns it, registration fails;
         // Settings reports that and the tray menu still works.
+        if (_hotkeyRegistered && _hotkeyHandle != Handle)
+        {
+            UnregisterHotKey(_hotkeyHandle, HotkeyId);
+            _hotkeyRegistered = false;
+        }
         if (!_hotkeyRegistered)
         {
             _hotkeyRegistered = RegisterHotKey(Handle, HotkeyId,
                 ModControl | ModShift | ModNoRepeat, (uint)Keys.M);
+            _hotkeyHandle = Handle;
         }
     }
 
@@ -2436,18 +2951,18 @@ internal sealed class MainForm : Form
                 return true;
             case Keys.Control | Keys.D1:
             case Keys.Control | Keys.NumPad1:
-                ShowSection("Chat");
+                ShowSection("Chat", focusFirst: true);
                 return true;
             case Keys.Control | Keys.D2:
             case Keys.Control | Keys.NumPad2:
-                ShowSection("Control");
+                ShowSection("Control", focusFirst: true);
                 return true;
             case Keys.Control | Keys.D3:
             case Keys.Control | Keys.NumPad3:
-                ShowSection("Log");
+                ShowSection("Log", focusFirst: true);
                 return true;
             case Keys.Control | Keys.Oemcomma:
-                ShowSection("Settings");
+                ShowSection("Settings", focusFirst: true);
                 return true;
             case Keys.Control | Keys.Home:
                 GoHome();
@@ -2475,7 +2990,156 @@ internal sealed class MainForm : Form
 
     // ---------- WebView2 ----------
 
-    private async Task InitWebViewAsync()
+    /// <summary>
+    /// Item 33 — every WebView2 setting Mem touches, with its decision:
+    /// script on (muse.ai needs it); web messages on (key forwarding,
+    /// source-verified); host objects OFF (page gets no .NET bridge);
+    /// DevTools OFF; default context menus on but filtered (item 37);
+    /// script dialogs intercepted locally, never native; status bar
+    /// off (shell shows state); zoom/pinch on (owner's chat zoom);
+    /// swipe navigation off (no accidental history jumps); browser
+    /// accelerator keys on (F11 etc. are also forwarded by script);
+    /// built-in error page off (Mem shows its own retry panel);
+    /// reputation checking only in enhanced-security mode (item 32);
+    /// password autosave / general autofill follow Settings (item 31);
+    /// dark preferred colour scheme; tracking prevention Strict in
+    /// enhanced mode, Balanced otherwise; user agent left at the
+    /// runtime default so muse.ai sees a normal WebView2.
+    /// </summary>
+    private void ApplyWebViewPolicy(CoreWebView2 core)
+    {
+        var settings = core.Settings;
+        settings.IsScriptEnabled = true;
+        settings.IsWebMessageEnabled = true;
+        settings.AreHostObjectsAllowed = false;
+        settings.AreDevToolsEnabled = false;
+        settings.AreDefaultContextMenusEnabled = true;
+        settings.AreDefaultScriptDialogsEnabled = false;
+        settings.IsStatusBarEnabled = false;
+        settings.IsZoomControlEnabled = true;
+        settings.IsPinchZoomEnabled = true;
+        settings.IsSwipeNavigationEnabled = false;
+        settings.AreBrowserAcceleratorKeysEnabled = true;
+        settings.IsBuiltInErrorPageEnabled = false;
+        settings.IsReputationCheckingRequired = _settings.EnhancedSecurityMode;
+        settings.IsPasswordAutosaveEnabled = _settings.PasswordAutosave;
+        settings.IsGeneralAutofillEnabled = _settings.GeneralAutofill;
+        try
+        {
+            core.Profile.PreferredColorScheme =
+                CoreWebView2PreferredColorScheme.Dark;
+            core.Profile.IsPasswordAutosaveEnabled = _settings.PasswordAutosave;
+            core.Profile.IsGeneralAutofillEnabled = _settings.GeneralAutofill;
+            core.Profile.PreferredTrackingPreventionLevel =
+                _settings.EnhancedSecurityMode
+                    ? CoreWebView2TrackingPreventionLevel.Strict
+                    : CoreWebView2TrackingPreventionLevel.Balanced;
+        }
+        catch
+        {
+            // Older runtime without profile policy APIs.
+        }
+
+        // Item 34 — certificate errors are never click-through-able in
+        // Mem: the navigation is cancelled and the owner is told. No
+        // AlwaysAllow path exists, whatever the page claims.
+        core.ServerCertificateErrorDetected += (_, args) =>
+        {
+            args.Action = CoreWebView2ServerCertificateErrorAction.Cancel;
+            _audit.Write("certificate_error_blocked",
+                ("status", args.ErrorStatus.ToString()));
+            ShowBalloon(BalloonKind.Info, 8000,
+                "Mem blocked a page with a certificate problem " +
+                $"({args.ErrorStatus}). The connection was cancelled.",
+                ToolTipIcon.Warning);
+            _announcer.Announce("Blocked a page with a certificate problem.");
+        };
+        // Item 34 — HTTP basic-auth and client-certificate prompts are
+        // refused outright: Mem never asks for or supplies credentials;
+        // muse.ai sign-in happens in the page itself.
+        core.BasicAuthenticationRequested += (_, args) =>
+        {
+            args.Cancel = true;
+            _audit.Write("basic_auth_refused");
+            ShowBalloon(BalloonKind.Info, 6000,
+                "A page asked for a username/password prompt; Mem " +
+                "refused it. Sign in through muse.ai itself.",
+                ToolTipIcon.Warning);
+        };
+        core.ClientCertificateRequested += (_, args) =>
+        {
+            args.Cancel = true;
+            _audit.Write("client_certificate_refused");
+        };
+
+        // Script dialogs (alert/confirm/prompt) render as Mem's local
+        // confirmation instead of a native dialog the page controls.
+        // Deny-focused; Enter never accepts.
+        core.ScriptDialogOpening += async (_, args) =>
+        {
+            var deferral = args.GetDeferral();
+            try
+            {
+                bool isAlert = args.Kind ==
+                    CoreWebView2ScriptDialogKind.Alert;
+                bool allowed = await ShowConfirmAsync(
+                    isAlert ? "Message from muse.ai" : "muse.ai asks",
+                    args.Message,
+                    args.Uri, timeoutSeconds: 60);
+                if (allowed) args.Accept();
+            }
+            catch
+            {
+                // Dismissed: the page sees a cancelled dialog.
+            }
+            finally
+            {
+                deferral.Complete();
+            }
+        };
+
+        // Item 37 — safe context menu: stock menu minus Inspect
+        // (DevTools are off anyway), plus one Mem action. Everything
+        // else (copy/paste/select all/back/forward/reload) stays.
+        core.ContextMenuRequested += (_, args) =>
+        {
+            for (int i = args.MenuItems.Count - 1; i >= 0; i--)
+            {
+                if (args.MenuItems[i].Name == "inspectElement")
+                    args.MenuItems.RemoveAt(i);
+            }
+            try
+            {
+                if (_webEnv is not null)
+                {
+                    var copyAddress = _webEnv.CreateContextMenuItem(
+                        "Copy page address", null,
+                        CoreWebView2ContextMenuItemKind.Command);
+                    string address = core.Source;
+                    copyAddress.CustomItemSelected += (_, _) =>
+                    {
+                        try { Clipboard.SetText(address); }
+                        catch { /* clipboard busy */ }
+                    };
+                    args.MenuItems.Add(copyAddress);
+                }
+            }
+            catch
+            {
+                // Menu still shows without the extra item.
+            }
+        };
+    }
+
+    private Task InitWebViewAsync()
+    {
+        // Single-flight: concurrent callers share one initialization
+        // (no double event subscription / environment race).
+        _webInitTask ??= InitWebViewCoreAsync();
+        return _webInitTask;
+    }
+
+    private async Task InitWebViewCoreAsync()
     {
         var web = _web;
         try
@@ -2495,14 +3159,7 @@ internal sealed class MainForm : Form
             if (IsDisposed || !ReferenceEquals(_web, web)) return;
             var core = web.CoreWebView2;
 
-            core.Settings.IsStatusBarEnabled = false;
-            // Dark profile: page popups/menus follow the dark shell.
-            try
-            {
-                core.Profile.PreferredColorScheme =
-                    CoreWebView2PreferredColorScheme.Dark;
-            }
-            catch { /* older runtime */ }
+            ApplyWebViewPolicy(core);
             // Sharpness: with PerMonitorV2 (Program.Main) the WinForms
             // WebView2 control sets its controller RasterizationScale to
             // this monitor's scale factor and tracks monitor changes, so
@@ -2684,6 +3341,7 @@ internal sealed class MainForm : Form
 
             core.NavigationCompleted += (_, args) =>
             {
+                LocalCounters.Navigation();
                 _loadingStrip.Visible = false;
                 RefreshHistoryButtons();
                 if (args.IsSuccess)
@@ -2709,6 +3367,7 @@ internal sealed class MainForm : Form
 
             core.ProcessFailed += (_, args) =>
             {
+                LocalCounters.WebProcessFailure();
                 if (!ReferenceEquals(_web, web)) return; // stale control
                 switch (ProcessFailurePolicy.Decide(
                     args.ProcessFailedKind.ToString(),
@@ -2741,44 +3400,79 @@ internal sealed class MainForm : Form
                 }
             };
 
-            core.DownloadStarting += (_, args) =>
+            core.DownloadStarting += (_, args) => HandleDownloadStarting(args);
+
+            // Item 35 — web notifications become tray balloons, only
+            // from muse.ai and only when the owner left them on. The
+            // page is told the notification was shown; clicking the
+            // balloon focuses Mem and reports the click back.
+            core.NotificationReceived += (_, args) =>
             {
-                string downloads = _settings.EffectiveDownloadFolder;
-                try
-                {
-                    Directory.CreateDirectory(downloads);
-                }
-                catch
-                {
-                    downloads = Path.Combine(
-                        Environment.GetFolderPath(
-                            Environment.SpecialFolder.UserProfile), "Downloads");
-                    Directory.CreateDirectory(downloads);
-                }
-                string name = Path.GetFileName(args.ResultFilePath);
-                if (string.IsNullOrWhiteSpace(name)) name = "download";
-                string target = UniquePath(Path.Combine(downloads, name));
-                args.ResultFilePath = target;
                 args.Handled = true;
-                args.DownloadOperation.StateChanged += (_, _) =>
+                LocalCounters.Notification();
+                if (!_settings.NotificationsToTray) return;
+                if (!UrlClassifier.IsTrustedMessageSource(args.SenderOrigin))
+                    return;
+                var notification = args.Notification;
+                _pendingNotification = notification;
+                string title = notification.Title;
+                string body = notification.Body;
+                if (title.Length > 80) title = title[..80];
+                if (body.Length > 160) body = body[..160];
+                try { notification.ReportShown(); } catch { /* gone */ }
+                ShowBalloon(BalloonKind.Notification, 8000,
+                    string.IsNullOrWhiteSpace(body)
+                        ? title : $"{title}\r\n{body}",
+                    ToolTipIcon.Info);
+                _announcer.Announce($"Notification: {title}");
+            };
+
+            // Item 36 — HTML fullscreen: the shell gets out of the way
+            // (sidebar hidden, window maximized) and restores exactly
+            // the previous state when the page exits fullscreen.
+            core.ContainsFullScreenElementChanged += (_, _) =>
+            {
+                if (core.ContainsFullScreenElement && !_fullscreenActive)
                 {
-                    if (args.DownloadOperation.State ==
-                        CoreWebView2DownloadState.Completed)
-                    {
-                        _downloadBalloonFolder = downloads;
-                        ShowBalloon(BalloonKind.Download, 4000,
-                            $"Download finished: {Path.GetFileName(target)}" +
-                            "\r\nClick to open the folder.", ToolTipIcon.Info);
-                    }
-                    else if (args.DownloadOperation.State ==
-                             CoreWebView2DownloadState.Interrupted)
-                    {
-                        ShowBalloon(BalloonKind.Info, 4000,
-                            $"Download failed: {Path.GetFileName(target)} " +
-                            $"({args.DownloadOperation.InterruptReason})",
+                    _fullscreenActive = true;
+                    _preFullscreenState = WindowState;
+                    _preFullscreenBarsHidden = _settings.BarsHidden;
+                    _sideBar.Visible = false;
+                    WindowState = FormWindowState.Maximized;
+                }
+                else if (!core.ContainsFullScreenElement && _fullscreenActive)
+                {
+                    _fullscreenActive = false;
+                    WindowState = _preFullscreenState;
+                    _sideBar.Visible = !_preFullscreenBarsHidden;
+                    ApplyResponsiveLayout();
+                }
+            };
+
+            // Item 38 — browser process monitoring: unexpected browser
+            // exit is surfaced + audited instead of a silent dead page;
+            // process-set changes refresh the Settings count.
+            env.BrowserProcessExited += (_, args) =>
+            {
+                if (IsDisposed) return;
+                BeginInvoke(() =>
+                {
+                    LocalCounters.WebProcessFailure();
+                    _audit.Write("browser_process_exited",
+                        ("kind", args.BrowserProcessExitKind.ToString()));
+                    if (!_webProcessFailed)
+                        ShowBalloon(BalloonKind.Info, 6000,
+                            "The browser process exited " +
+                            $"({args.BrowserProcessExitKind}). " +
+                            "Use Retry in the chat if the page is stuck.",
                             ToolTipIcon.Warning);
-                    }
-                };
+                });
+            };
+            env.ProcessInfosChanged += (_, _) =>
+            {
+                if (_section == "Settings" && _settingsBuilt &&
+                    !IsDisposed && IsHandleCreated)
+                    BeginInvoke(RefreshSettingsInfo);
             };
 
             _webReady = true;
@@ -2793,6 +3487,7 @@ internal sealed class MainForm : Form
         {
             if (IsDisposed) return;
             _webReady = false;
+            _webInitTask = null;
             ShowPageError(
                 "Mem could not start the embedded browser. Please make " +
                 "sure the Microsoft Edge WebView2 Runtime is installed.\r\n" +
@@ -2800,6 +3495,75 @@ internal sealed class MainForm : Form
         }
     }
 
+
+
+    /// <summary>Unified download handling (main + child windows):
+    /// executable/script downloads need local confirmation first.</summary>
+    private async void HandleDownloadStarting(
+        CoreWebView2DownloadStartingEventArgs args)
+    {
+        string name = Path.GetFileName(args.ResultFilePath);
+        if (string.IsNullOrWhiteSpace(name)) name = "download";
+        if (DownloadPolicy.NeedsConfirmation(name))
+        {
+            var deferral = args.GetDeferral();
+            try
+            {
+                bool allowed = await ShowConfirmAsync(
+                    "Executable download",
+                    "The page wants to download a program or script. " +
+                    "Only allow files you expected from a source you trust.",
+                    $"{name}\r\n{args.DownloadOperation.Uri}",
+                    timeoutSeconds: 60);
+                if (!allowed)
+                {
+                    args.Cancel = true;
+                    return;
+                }
+            }
+            catch { args.Cancel = true; return; }
+            finally { deferral.Complete(); }
+        }
+        string downloads = _settings.EffectiveDownloadFolder;
+        try { Directory.CreateDirectory(downloads); }
+        catch
+        {
+            downloads = Path.Combine(
+                Environment.GetFolderPath(
+                    Environment.SpecialFolder.UserProfile), "Downloads");
+            Directory.CreateDirectory(downloads);
+        }
+        string target = UniquePath(Path.Combine(downloads, name));
+        args.ResultFilePath = target;
+        args.Handled = true;
+        _activeDownloads++;
+        LocalCounters.Download();
+        args.DownloadOperation.StateChanged += (_, _) =>
+        {
+            if (args.DownloadOperation.State is
+                CoreWebView2DownloadState.Completed or
+                CoreWebView2DownloadState.Interrupted)
+                _activeDownloads = Math.Max(0, _activeDownloads - 1);
+            if (args.DownloadOperation.State ==
+                CoreWebView2DownloadState.Completed)
+            {
+                _downloadBalloonFolder = downloads;
+                ShowBalloon(BalloonKind.Download, 4000,
+                    $"Download finished: {Path.GetFileName(target)}" +
+                    "\r\nClick to open the folder.", ToolTipIcon.Info);
+                _announcer.Announce(
+                    $"Download finished: {Path.GetFileName(target)}");
+            }
+            else if (args.DownloadOperation.State ==
+                     CoreWebView2DownloadState.Interrupted)
+            {
+                ShowBalloon(BalloonKind.Info, 4000,
+                    $"Download failed: {Path.GetFileName(target)} " +
+                    $"({args.DownloadOperation.InterruptReason})",
+                    ToolTipIcon.Warning);
+            }
+        };
+    }
 
     /// <summary>Real child window for muse.ai popups and about:blank
     /// sign-in shells: same profile/environment, dark shell, external
@@ -2826,22 +3590,38 @@ internal sealed class MainForm : Form
                 Dock = DockStyle.Fill,
                 DefaultBackgroundColor = Bg
             };
+            // Identity strip: the real host is always visible, so a
+            // sign-in popup cannot impersonate another site.
+            var identity = new Label
+            {
+                Dock = DockStyle.Top,
+                Height = 30,
+                BackColor = BarBg,
+                ForeColor = TextMain,
+                Font = new Font("Segoe UI Semibold", 10f),
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(12, 0, 12, 0),
+                Text = "Mem — popup"
+            };
             form.Controls.Add(child);
+            form.Controls.Add(identity);
             form.Shown += (_, _) => DarkTitleBar.Apply(form.Handle);
             await child.EnsureCoreWebView2Async(_webEnv);
             var core = child.CoreWebView2;
-            try
+            ApplyWebViewPolicy(core);
+            void UpdateIdentity()
             {
-                core.Profile.PreferredColorScheme =
-                    CoreWebView2PreferredColorScheme.Dark;
+                if (form.IsDisposed) return;
+                string host = Uri.TryCreate(core.Source, UriKind.Absolute,
+                    out var u) ? u.Host : core.Source;
+                identity.Text = $"Mem — popup — {host}";
+                form.Text = core.DocumentTitle.Length > 0
+                    ? $"{core.DocumentTitle} — {host}"
+                    : $"Mem — {host}";
             }
-            catch { /* older runtime */ }
-            core.Settings.IsStatusBarEnabled = false;
-            core.DocumentTitleChanged += (_, _) =>
-            {
-                if (!form.IsDisposed && core.DocumentTitle.Length > 0)
-                    form.Text = core.DocumentTitle;
-            };
+            core.DocumentTitleChanged += (_, _) => UpdateIdentity();
+            core.SourceChanged += (_, _) => UpdateIdentity();
+            UpdateIdentity();
             core.WindowCloseRequested += (_, _) =>
             {
                 if (!form.IsDisposed) form.Close();
@@ -2872,6 +3652,62 @@ internal sealed class MainForm : Form
                 // Child windows never get device permissions silently.
                 perm.State = CoreWebView2PermissionState.Deny;
             };
+            core.DownloadStarting += (_, dl) => HandleDownloadStarting(dl);
+            // Popup windows never raise tray notifications.
+            core.NotificationReceived += (_, n) => n.Handled = true;
+            core.ProcessFailed += (_, pf) =>
+            {
+                if (ProcessFailurePolicy.Decide(
+                        pf.ProcessFailedKind.ToString(), false) ==
+                    ProcessRecovery.Recreate && !form.IsDisposed)
+                {
+                    ShowBalloon(BalloonKind.Info, 5000,
+                        "The popup browser process stopped; the popup was closed.",
+                        ToolTipIcon.Warning);
+                    form.Close();
+                }
+            };
+            core.NewWindowRequested += async (_, nw) =>
+            {
+                switch (UrlClassifier.Classify(nw.Uri))
+                {
+                    case UrlKind.Internal:
+                    case UrlKind.ChildWindow:
+                        await OpenChildWindowAsync(nw);
+                        break;
+                    case UrlKind.ExternalWeb:
+                    case UrlKind.ExternalSchemeAllowed:
+                        nw.Handled = true;
+                        OpenExternalWithFeedback(nw.Uri);
+                        break;
+                    case UrlKind.ExternalSchemeConfirm:
+                        nw.Handled = true;
+                        ConfirmExternalScheme(nw.Uri);
+                        break;
+                    default:
+                        nw.Handled = true;
+                        break;
+                }
+            };
+            try
+            {
+                core.LaunchingExternalUriScheme += (_, ext) =>
+                {
+                    switch (UrlClassifier.Classify(ext.Uri))
+                    {
+                        case UrlKind.ExternalSchemeAllowed:
+                            break;
+                        case UrlKind.ExternalSchemeConfirm:
+                            ext.Cancel = true;
+                            ConfirmExternalScheme(ext.Uri);
+                            break;
+                        default:
+                            ext.Cancel = true;
+                            break;
+                    }
+                };
+            }
+            catch { /* older runtime */ }
             args.NewWindow = core;
             args.Handled = true;
             form.Show(this);

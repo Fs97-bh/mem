@@ -6,12 +6,24 @@
     <UseWindowsForms>true</UseWindowsForms>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <Nullable>enable</Nullable>
+    <!-- Item 5: static analysis at the .NET 10 level. The companion
+         .editorconfig is a separate file the owner can add; analysis
+         itself is enforced here so CI and local builds agree. -->
+    <AnalysisLevel>10.0</AnalysisLevel>
+    <AnalysisMode>Recommended</AnalysisMode>
+    <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
+    <!-- Item 29: GC mode stated explicitly (workstation + concurrent,
+         the right shape for a single-window UI app). No heap limits or
+         latency modes: those change only with measurements from the
+         local counters (item 47) on the owner's PC. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Mem</AssemblyName>
     <RootNamespace>Mem</RootNamespace>
-    <Version>4.0.17</Version>
+    <Version>4.0.21</Version>
     <ApplicationIcon Condition="Exists('app.ico')">app.ico</ApplicationIcon>
     <!-- Single-file self-contained publish; native libraries MUST be embedded
          so WebView2Loader.dll is present at runtime. -->

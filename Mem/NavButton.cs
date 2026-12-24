@@ -21,16 +21,36 @@ internal sealed class NavButton : Button
     private static Color TextDim => Theme.TextDim;
 
     public string Section { get; }
+    private bool _isActive;
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public bool IsActive { get; set; }
+    public bool IsActive
+    {
+        get => _isActive;
+        set
+        {
+            if (_isActive == value) return;
+            _isActive = value;
+            AccessibilityNotifyClients(AccessibleEvents.StateChange, -1);
+        }
+    }
 
     /// <summary>Status dot color (Control entry); null hides the dot.</summary>
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color? StatusDot { get; set; }
 
     /// <summary>Countdown text shown under the caption while a session runs.</summary>
+    private string? _countdown;
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public string? Countdown { get; set; }
+    public string? Countdown
+    {
+        get => _countdown;
+        set
+        {
+            if (_countdown == value) return;
+            _countdown = value;
+            AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
+        }
+    }
 
     /// <summary>Optional icon/caption color (e.g. red Stop, green Extend)
     /// for the action entries that live in the sidebar with the nav.</summary>
@@ -59,6 +79,29 @@ internal sealed class NavButton : Button
                  ControlStyles.UserPaint, true);
     }
 
+    // Item 11 — the active bar, status dot and countdown are painted
+    // state; expose them as Selected/Value so they are not colour-only
+    // for assistive tech either.
+    protected override AccessibleObject CreateAccessibilityInstance() =>
+        new NavAccessibleObject(this);
+
+    private sealed class NavAccessibleObject(NavButton owner)
+        : ControlAccessibleObject(owner)
+    {
+        public override AccessibleRole Role => AccessibleRole.PushButton;
+        public override string? Name =>
+            string.IsNullOrEmpty(owner.AccessibleName)
+                ? owner.Section : owner.AccessibleName;
+        public override string? Value => owner.Countdown is { } left
+            ? $"{owner.Section}, {left} remaining"
+            : owner.IsActive ? $"{owner.Section}, current section"
+            : owner.Section;
+        public override AccessibleStates State =>
+            base.State |
+            (owner.IsActive ? AccessibleStates.Selected : AccessibleStates.None) |
+            (owner.Enabled ? AccessibleStates.None : AccessibleStates.Unavailable);
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
@@ -66,14 +109,13 @@ internal sealed class NavButton : Button
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         float dpi = DeviceDpi / 96f;
         bool hover = ClientRectangle.Contains(PointToClient(Cursor.Position));
-        using (var bg = new SolidBrush(
-                   IsActive ? ActiveBg : hover ? HoverBg : RailBg))
-            g.FillRectangle(bg, ClientRectangle);
+        g.FillRectangle(PaintCache.Brush(
+            IsActive ? ActiveBg : hover ? HoverBg : RailBg), ClientRectangle);
 
         if (IsActive)
         {
-            using var bar = new SolidBrush(Accent);
-            g.FillRectangle(bar, 0, 8 * dpi, 3 * dpi, Height - 16 * dpi);
+            g.FillRectangle(PaintCache.Brush(Accent),
+                0, 8 * dpi, 3 * dpi, Height - 16 * dpi);
         }
 
         Color iconColor = !Enabled ? TextDim : IconColorOverride ??
@@ -94,39 +136,31 @@ internal sealed class NavButton : Button
             float d = 9f * dpi;
             var dotRect = new RectangleF(
                 iconRect.Right - d / 2f, iconRect.Top - 2f * dpi, d, d);
-            using var dotBrush = new SolidBrush(dot);
-            using var ring = new Pen(RailBg, 1.5f * dpi);
-            g.FillEllipse(dotBrush, dotRect);
-            g.DrawEllipse(ring, dotRect);
+            g.FillEllipse(PaintCache.Brush(dot), dotRect);
+            g.DrawEllipse(PaintCache.Pen(RailBg, 1.5f * dpi), dotRect);
         }
 
         // Captions stay small and single-line so "Settings" fits its
         // button at every interface font size; the countdown gets its
         // own row below the caption instead of overlapping it.
         float captionSize = Math.Clamp(Font.Size - 2f, 7.5f, 9.5f);
-        using var captionFont = new Font("Segoe UI Semibold", captionSize);
-        using var captionBrush = new SolidBrush(
-                CaptionColorOverride ??
-                (Theme.HighContrast && (IsActive || hover)
-                    ? Theme.TextOnHover
-                    : IsActive ? TextMain : TextDim));
+        var captionFont = PaintCache.Font("Segoe UI Semibold", captionSize);
+        var captionBrush = PaintCache.Brush(
+            CaptionColorOverride ??
+            (Theme.HighContrast && (IsActive || hover)
+                ? Theme.TextOnHover
+                : IsActive ? TextMain : TextDim));
         float captionHeight = captionSize * 1.9f * dpi;
         var captionRect = new RectangleF(
             1f, iconRect.Bottom + 2f * dpi, Width - 2f, captionHeight);
-        using var centered = new StringFormat
-        {
-            Alignment = StringAlignment.Center,
-            LineAlignment = StringAlignment.Near,
-            FormatFlags = StringFormatFlags.NoWrap,
-            Trimming = StringTrimming.EllipsisCharacter
-        };
+        var centered = PaintCache.CenteredTop;
         if (ShowCaption)
             g.DrawString(Section, captionFont, captionBrush, captionRect, centered);
 
         if (!string.IsNullOrEmpty(Countdown))
         {
-            using var countFont = new Font("Segoe UI Semibold", captionSize);
-            using var countBrush = new SolidBrush(Theme.DotGreen);
+            var countFont = PaintCache.Font("Segoe UI Semibold", captionSize);
+            var countBrush = PaintCache.Brush(Theme.DotGreen);
             var countRect = new RectangleF(
                 1f, captionRect.Bottom + 1f * dpi, Width - 2f, captionHeight);
             g.DrawString(Countdown, countFont, countBrush, countRect, centered);

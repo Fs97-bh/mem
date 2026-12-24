@@ -422,16 +422,18 @@ internal sealed class ControlBridge : IDisposable
                 Stop("accept_loop_failed");
                 break;
             }
-            if (!_clientGate.Wait(0))
+            if (!_clientGate.Wait(0, CancellationToken.None))
             {
                 client.Dispose(); // too many concurrent connections
                 continue;
             }
+            // Deliberately not the accept-loop token: an accepted
+            // client finishes its request even as the loop stops.
             _ = Task.Run(async () =>
             {
                 try { await HandleClientAsync(client); }
                 finally { _clientGate.Release(); }
-            });
+            }, CancellationToken.None);
         }
     }
 
@@ -459,7 +461,8 @@ internal sealed class ControlBridge : IDisposable
                     return;
                 }
                 var (status, payload) = await RouteAsync(request, remote);
-                await WriteResponseAsync(stream, status, payload);
+                await WriteResponseAsync(stream, status,
+                        (Dictionary<string, object?>)payload);
             }
             catch
             {
@@ -528,7 +531,8 @@ internal sealed class ControlBridge : IDisposable
         return -1;
     }
 
-    private static async Task WriteResponseAsync(NetworkStream stream, int status, object payload)
+    private static async Task WriteResponseAsync(NetworkStream stream, int status,
+        Dictionary<string, object?> payload)
     {
         string reason = status switch
         {
@@ -538,7 +542,8 @@ internal sealed class ControlBridge : IDisposable
             500 => "Internal Server Error",
             _ => "Error"
         };
-        byte[] body = JsonSerializer.SerializeToUtf8Bytes(payload);
+        byte[] body = JsonSerializer.SerializeToUtf8Bytes(payload,
+            MemJsonCompactContext.Default.DictionaryStringObject);
         string head = $"HTTP/1.1 {status} {reason}\r\n" +
                       "Content-Type: application/json; charset=utf-8\r\n" +
                       $"Content-Length: {body.Length}\r\n" +
@@ -549,13 +554,13 @@ internal sealed class ControlBridge : IDisposable
         await stream.FlushAsync();
     }
 
-    private static object Ok(object data) => new Dictionary<string, object?>
+    private static Dictionary<string, object?> Ok(object? data) => new Dictionary<string, object?>
     {
         ["ok"] = true,
         ["data"] = data
     };
 
-    private static object Error(string message) => new Dictionary<string, object?>
+    private static Dictionary<string, object?> Error(string message) => new Dictionary<string, object?>
     {
         ["ok"] = false,
         ["error"] = message
@@ -677,7 +682,7 @@ internal sealed class ControlBridge : IDisposable
         }
     }
 
-    private (int, object) Health() =>
+    private static (int, object) Health() =>
         // Unauthenticated, so it reveals nothing about the session:
         // no control state, pairing, expiry, or audit health.
         (200, Ok(new Dictionary<string, object?> { ["status"] = "ok" }));

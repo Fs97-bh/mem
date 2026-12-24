@@ -126,7 +126,11 @@ internal sealed class CursorOverlay : Form
         if (tip is { } p) PlaceAt(p);
         _shownOnce = true;
         if (!Visible) { CreateControl(); Show(); }
-        _rippleStart = DateTime.UtcNow;
+        // Reduced motion: start near the final ring so the signal is
+        // a brief static mark, not an expanding animation.
+        _rippleStart = WindowsAccessibility.ReducedMotion
+            ? DateTime.UtcNow.AddMilliseconds(-420)
+            : DateTime.UtcNow;
         _timer.Start();
         Render();
     }
@@ -349,7 +353,7 @@ internal sealed class CursorOverlay : Form
             if (old != IntPtr.Zero) SelectObject(memDc, old);
             if (dib != IntPtr.Zero) DeleteObject(dib);
             DeleteDC(memDc);
-            ReleaseDC(IntPtr.Zero, screenDc);
+            _ = ReleaseDC(IntPtr.Zero, screenDc);
         }
     }
 
