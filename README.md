@@ -1,4 +1,4 @@
-# Mem 4.0.17
+# Mem 4.0.21
 
 Mem is a personal Windows app built from scratch: an English, dark,
 Fluent-style shell that embeds https://muse.ai with WebView2, so your
@@ -61,7 +61,7 @@ administrator, and a compact layout for narrow windows.
   confirmation dialogs; 8.5–14 pt, applied immediately and saved),
   **Chat zoom** (the muse.ai page only), clear browser cache (disk
   cache only — cookies and your muse.ai sign-in are kept), and restart
-  as administrator. Settings also shows the version (**Mem 4.0.17**;
+  as administrator. Settings also shows the version (**Mem 4.0.21**;
   updates are installed manually from a new package — there is no
   automatic updater), a **download folder** choice (choose / open /
   back to Downloads), and **Export / Import settings** (JSON, no
@@ -188,6 +188,49 @@ Settings shows the WebView2 Runtime version. Downloads
 go to your chosen download folder (Downloads by default, original file
 names kept) with a tray notification on success — click it to open the
 folder — and on failure.
+
+## What's new in 4.0.21
+
+- Fixed red-X boxes on Control-panel buttons/radios: replaced
+  interface fonts are no longer disposed while Mem runs (ambient
+  references could still paint with them), and owner-drawn captions
+  paint with a cached, never-disposed font plus clamped text
+  rectangles, so DrawString cannot throw on a stale font.
+
+## What's new in 4.0.20
+
+- Fixed sidebar top clipping: layout always starts from the top,
+  scroll offset is reset when content fits, brand row has more
+  room, and layout is forced once the window is shown.
+
+## What's new in 4.0.19
+
+Long-list batch: deferred WebView2 start when minimized, accessibility
+objects and live announcements, WCAG target-size audit, access keys,
+source-generated JSON, lazy Settings/Log panels, power-efficiency suspend,
+explicit password/autofill policy, certificate/basic-auth refusal, web
+notifications to tray, HTML fullscreen, safe context menu, WebView2 process
+monitoring, graded site-data clearing, one-button local diagnostics bundle,
+hash-chained audit log with selective flush, crash correlation IDs, optional
+minidump (off by default), local-only counters, settings schema migration
+with downgrade guard, local-data inventory/retention, and string-resource
+readiness. Tests/CI/docs: bridge integration and fuzz/property tests,
+performance budget, Dependabot/CodeQL/SBOM workflows, architecture rules,
+CHANGELOG/ARCHITECTURE/THIRD-PARTY-NOTICES and an Arabic README.
+
+## What's new in 4.0.18
+
+- Popup (child) windows show an identity strip with the real host,
+  and share the main window's download, crash, new-window and
+  app-protocol handling. Trust is narrowed to the exact muse.ai
+  host (subdomains are external), and executable/script downloads
+  ask for local confirmation first.
+- WebView2 initialization is single-flight; confirmation dialogs
+  queue FIFO one at a time and are denied when the control session
+  ends; control/bidi characters in dialog text are escaped.
+- Settings rows wrap on narrow windows, balloon identity survives
+  replacement, Ctrl+Shift+M re-registers after a handle change, and
+  --restarted-admin is honored only from an elevated copy.
 
 ## What's new in 4.0.17
 
