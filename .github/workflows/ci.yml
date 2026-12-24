@@ -102,7 +102,7 @@ jobs:
           dotnet CycloneDX Mem/Mem.csproj -o sbom -fn sbom.json -F Json
 
       - name: Upload build + PDB + checksums + SBOM + UI evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mem-ci-${{ github.sha }}
           path: |
