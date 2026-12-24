@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Item 19 (Coverlet coverage with thresholds for critical files).
+     Coverlet is NOT a package dependency of Mem.Tests (zero-package
+     supply chain). This runsettings file is consumed only when the
+     owner opts in on a machine/CI job with network access:
+     Opt-in command: see docs/mutation-coverage-benchmark.md.
+     Threshold policy (docs/mutation-coverage-benchmark.md):
+     CoreLogic.cs + AppSettings.cs are the critical files linked into
+     Mem.Tests; line coverage of those two must stay >= 90% and any
+     drop is investigated, not threshold-lowered. UI/bridge files are
+     excluded here because they cannot run headless; they are covered
+     by the Windows UI matrix (docs/ui-matrix.md), not by a number. -->
+<RunSettings>
+  <DataCollectionRunSettings>
+    <DataCollectors>
+      <DataCollector friendlyName="XPlat code coverage">
+        <Configuration>
+          <Format>cobertura</Format>
+          <Include>[Mem.Tests]*</Include>
+          <ExcludeByFile>**/Program.cs,**/MicroBenchmarks.cs</ExcludeByFile>
+          <SkipAutoProps>true</SkipAutoProps>
+        </Configuration>
+      </DataCollector>
+    </DataCollectors>
+  </DataCollectionRunSettings>
+</RunSettings>

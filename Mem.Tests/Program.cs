@@ -2,6 +2,9 @@ using Mem;
 
 // Minimal test runner: each Check is one assertion; any failure
 // prints FAIL and makes the process exit non-zero.
+// `--bench` runs the pure-logic micro-benchmarks instead of tests
+// (items 8/20; see MicroBenchmarks.cs and docs/performance-budget.md).
+if (args.Contains("--bench")) return MicroBenchmarks.Run();
 
 int passed = 0, failed = 0;
 void Check(string name, bool condition)
@@ -251,7 +254,7 @@ void Eq<T>(string name, T expected, T actual) =>
 // ---------- URL classifier (the about:blank fix) ----------
 {
     Eq("muse internal", UrlKind.Internal, UrlClassifier.Classify("https://muse.ai/chat"));
-    Eq("muse subdomain internal", UrlKind.Internal, UrlClassifier.Classify("https://app.muse.ai/x"));
+    Eq("muse subdomain external", UrlKind.ExternalWeb, UrlClassifier.Classify("https://app.muse.ai/x"));
     Eq("fakemuse external", UrlKind.ExternalWeb, UrlClassifier.Classify("https://fakemuse.ai/x"));
     Eq("muse.evil external", UrlKind.ExternalWeb, UrlClassifier.Classify("https://muse.ai.evil.example/x"));
     Eq("http muse external", UrlKind.ExternalWeb, UrlClassifier.Classify("http://muse.ai/x"));
@@ -268,6 +271,7 @@ void Eq<T>(string name, T expected, T actual) =>
     Check("trusted source muse", UrlClassifier.IsTrustedMessageSource("https://muse.ai/chat"));
     Check("untrusted source fake", !UrlClassifier.IsTrustedMessageSource("https://fakemuse.ai/"));
     Check("untrusted source blank", !UrlClassifier.IsTrustedMessageSource("about:blank"));
+    Check("untrusted subdomain", !UrlClassifier.IsTrustedMessageSource("https://app.muse.ai/"));
 }
 
 // ---------- permission policy ----------
@@ -280,6 +284,8 @@ void Eq<T>(string name, T expected, T actual) =>
         PermissionPolicy.Decide("Geolocation", "https://muse.ai/chat"));
     Eq("mic from evil denied", PermissionDecision.Deny,
         PermissionPolicy.Decide("Microphone", "https://evil.example/"));
+    Eq("mic from subdomain denied", PermissionDecision.Deny,
+        PermissionPolicy.Decide("Microphone", "https://app.muse.ai/"));
 }
 
 // ---------- process failure recovery ----------
@@ -671,6 +677,42 @@ void Eq<T>(string name, T expected, T actual) =>
     Check("occlusion refused no foreground",
         !PenPolicy.IsOcclusionClear(0, 0));
 }
+
+
+// ---------- 4.0.18: dialog text + download policy ----------
+{
+    Eq("plain text untouched", "hello مرحبا", DialogText.Escape("hello مرحبا"));
+    Eq("bidi override escaped", "a\\u202Eb", DialogText.Escape("a\u202Eb"));
+    Eq("control escaped", "a\\u0007b", DialogText.Escape("a\u0007b"));
+    Eq("newline kept", "a\nb", DialogText.Escape("a\nb"));
+    Check("exe download confirms", DownloadPolicy.NeedsConfirmation("setup.exe"));
+    Check("ps1 download confirms", DownloadPolicy.NeedsConfirmation("x.PS1"));
+    Check("trailing dot exe confirms", DownloadPolicy.NeedsConfirmation("setup.exe."));
+    Check("pdf direct", !DownloadPolicy.NeedsConfirmation("doc.pdf"));
+    Check("no ext direct", !DownloadPolicy.NeedsConfirmation("README"));
+    Check("empty confirms", DownloadPolicy.NeedsConfirmation(""));
+}
+
+// ---------- 4.0.21: paint guards (red-X regression) ----------
+{
+    var r = PaintGeometry.RadioTextRect(160, 30, 1f);
+    Check("radio text rect positive", r.Width > 0 && r.Height == 30);
+    var zero = PaintGeometry.RadioTextRect(0, 0, 1f);
+    Check("zero-size rect clamped", zero.Width == 0 && zero.Height == 0);
+    var narrow = PaintGeometry.RadioTextRect(10, 30, 2f);
+    Check("narrow rect never negative", narrow.Width == 0);
+    var nan = PaintGeometry.RadioTextRect(float.NaN, float.NaN, float.NaN);
+    Check("nan rect clamped", nan.Width == 0 && nan.Height == 0);
+    Check("valid font spec", PaintGeometry.IsValidFontSpec("Segoe UI", 10.5f));
+    Check("empty family refused", !PaintGeometry.IsValidFontSpec("", 10f));
+    Check("zero size refused", !PaintGeometry.IsValidFontSpec("Segoe UI", 0f));
+    Check("nan size refused",
+        !PaintGeometry.IsValidFontSpec("Segoe UI", float.NaN));
+}
+
+// ---------- items 6 + 7: integration pipeline + property/fuzz ----------
+IntegrationTests.Run(Check);
+FuzzPropertyTests.Run(Check);
 
 Console.WriteLine($"\n{passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;

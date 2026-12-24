@@ -17,6 +17,7 @@
     <!-- The exact production sources under test, linked not copied. -->
     <Compile Include="..\Mem\CoreLogic.cs" Link="CoreLogic.cs" />
     <Compile Include="..\Mem\AppSettings.cs" Link="AppSettings.cs" />
+    <Compile Include="..\Mem\MemJson.cs" Link="MemJson.cs" />
   </ItemGroup>
 
 </Project>
