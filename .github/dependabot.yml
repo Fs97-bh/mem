@@ -1,0 +1,30 @@
+# Item 51: Dependabot updates, never auto-merged. There is
+# deliberately NO auto-merge workflow in this repo: every bump is a
+# PR the owner reviews, because Mem's supply chain is one package
+# (Microsoft.Web.WebView2) plus the SDK pin in global.json.
+# Item 53: the github-actions ecosystem also reports the commit SHA
+# behind each action tag, which is how the tag->SHA pinning
+# follow-up in docs/branch-protection.md gets verified SHAs.
+version: 2
+updates:
+  - package-ecosystem: "nuget"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels: ["dependencies", "nuget"]
+    commit-message:
+      prefix: "deps(nuget)"
+    # packages.lock.json is committed; a bump PR must update it too.
+    # (Dependabot does this for NuGet lock files automatically.)
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels: ["dependencies", "github-actions"]
+    commit-message:
+      prefix: "deps(actions)"

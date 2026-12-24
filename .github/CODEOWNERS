@@ -1,0 +1,4 @@
+# Item 54: every path is owned by the repo owner. Branch
+# protection itself is a repository setting, not a file; the exact
+# settings checklist is docs/branch-protection.md.
+* @Fs97-bh
