@@ -29,7 +29,7 @@ internal sealed class MainForm : Form
     private static Color DotGray => Theme.DotGray;
     private static Color DotYellow => Theme.DotYellow;
     private static Color DotGreen => Theme.DotGreen;
-    public const string AppVersion = "4.0.21";
+    public const string AppVersion = "4.0.24";
 
     private const int HotkeyId = 1;
     private const int WmHotkey = 0x0312;
@@ -1085,7 +1085,9 @@ internal sealed class MainForm : Form
                    "one command grants broad execution control for the " +
                    "rest of the session; approving an open/launch/write " +
                    "never does. Deleting, moving, overwriting, and " +
-                   "killing always ask separately.",
+                   "killing always ask separately. Foreground mouse/keyboard " +
+                   "(stage 3) needs its own separate approval each " +
+                   "session and is never stored.",
             ForeColor = TextDim,
             Tag = "dim",
             AutoSize = true,
