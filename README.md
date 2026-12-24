@@ -1,5 +1,7 @@
 # Mem
 
+[![CI](https://github.com/Fs97-bh/mem/actions/workflows/ci.yml/badge.svg)](https://github.com/Fs97-bh/mem/actions/workflows/ci.yml)
+
 Mem is a personal, unofficial Windows app: a dark Fluent-style shell that
 embeds [muse.ai](https://muse.ai) with WebView2, plus an optional
 **temporary, locally approved control bridge** so an assistant on your own
