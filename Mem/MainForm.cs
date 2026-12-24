@@ -29,7 +29,7 @@ internal sealed class MainForm : Form
     private static Color DotGray => Theme.DotGray;
     private static Color DotYellow => Theme.DotYellow;
     private static Color DotGreen => Theme.DotGreen;
-    public const string AppVersion = "4.0.11";
+    public const string AppVersion = "4.0.17";
 
     private const int HotkeyId = 1;
     private const int WmHotkey = 0x0312;
@@ -1473,8 +1473,18 @@ internal sealed class MainForm : Form
 
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
     {
+        // Monitor added/removed/rescaled: the assistant cursor's
+        // position belongs to the old layout, so park it instantly.
+        // The bridge re-detects monitors on its next request and
+        // refuses stale element captures.
         if (!IsDisposed && IsHandleCreated)
-            BeginInvoke(() => { _lastLayoutKey = null; EnsureOnScreen(); ApplyResponsiveLayout(); });
+            BeginInvoke(() =>
+            {
+                _cursorOverlay?.HideCursor();
+                _lastLayoutKey = null;
+                EnsureOnScreen();
+                ApplyResponsiveLayout();
+            });
     }
 
     /// <summary>Opens an external URI, reporting failure instead of
@@ -1707,7 +1717,7 @@ internal sealed class MainForm : Form
 
     private void ExportSettings()
     {
-        using var dialog = new SaveFileDialog
+        using var dialog = new System.Windows.Forms.SaveFileDialog
         {
             Title = "Export Mem settings",
             Filter = "JSON (*.json)|*.json",
@@ -1749,7 +1759,7 @@ internal sealed class MainForm : Form
 
     private void ImportSettings()
     {
-        using var dialog = new OpenFileDialog
+        using var dialog = new System.Windows.Forms.OpenFileDialog
         {
             Title = "Import Mem settings",
             Filter = "JSON (*.json)|*.json"
@@ -2033,7 +2043,7 @@ internal sealed class MainForm : Form
 
     private void ExportLog()
     {
-        using var dialog = new SaveFileDialog
+        using var dialog = new System.Windows.Forms.SaveFileDialog
         {
             Title = "Export audit log",
             Filter = "JSON lines (*.jsonl)|*.jsonl|Text (*.txt)|*.txt",

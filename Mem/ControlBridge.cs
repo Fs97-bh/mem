@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Drawing.Imaging;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -66,6 +67,13 @@ internal sealed class ControlBridge : IDisposable
     private readonly SlidingWindowLimiter _processLimiter = new(60, TimeSpan.FromMinutes(1));
     private readonly SlidingWindowLimiter _infoLimiter = new(60, TimeSpan.FromMinutes(1));
     private readonly SlidingWindowLimiter _cursorLimiter = new(600, TimeSpan.FromMinutes(1));
+    private readonly SlidingWindowLimiter _uiCaptureLimiter = new(60, TimeSpan.FromMinutes(1));
+    private readonly SlidingWindowLimiter _uiActionLimiter = new(120, TimeSpan.FromMinutes(1));
+    private readonly SemanticUi _semanticUi = new();
+    private readonly SlidingWindowLimiter _penLimiter = new(120, TimeSpan.FromMinutes(1));
+    private long _lastOwnInputTick;
+    private string? _monitorFingerprint;
+    private string? _captureMonitorFingerprint;
     private DateTimeOffset _lastCursorAudit = DateTimeOffset.MinValue;
     private DateTimeOffset _lastActivity;
     private readonly AuditFailureAggregator _failureAudit = new();
@@ -228,6 +236,10 @@ internal sealed class ControlBridge : IDisposable
         _processLimiter.Reset();
         _infoLimiter.Reset();
         _cursorLimiter.Reset();
+        _uiCaptureLimiter.Reset();
+        _uiActionLimiter.Reset();
+        _penLimiter.Reset();
+        _semanticUi.Clear();
         lock (_gate) _lastFailure = null;
         if (!WriteAudit("session_started",
                 ("minutes", minutes),
@@ -304,6 +316,8 @@ internal sealed class ControlBridge : IDisposable
         }
         _audit.Write(reason == "expired" ? "session_expired" : "session_stopped",
             ("reason", reason));
+        // Element references die with the session, instantly.
+        _semanticUi.Clear();
         // The second cursor dies with the session, instantly.
         try { CursorRequested?.Invoke(CursorAction.Hide, null, null); }
         catch { }
@@ -593,6 +607,7 @@ internal sealed class ControlBridge : IDisposable
                 ("GET", "/info") => Authorized(req, remote, Info),
                 ("GET", "/log") => Authorized(req, remote, Log),
                 ("GET", "/screen/screenshot") => Authorized(req, remote, Screenshot),
+                ("GET", "/screen/monitors") => Authorized(req, remote, Monitors),
                 ("POST", "/exec/powershell") => await AuthorizedAsync(req, remote,
                     () => ExecPowerShellAsync(req)),
                 ("POST", "/exec/run") => await AuthorizedAsync(req, remote,
@@ -624,14 +639,32 @@ internal sealed class ControlBridge : IDisposable
                     () => Cursor(req, CursorAction.Move)),
                 ("POST", "/cursor/ripple") => Authorized(req, remote,
                     () => Cursor(req, CursorAction.Ripple)),
+                ("POST", "/ui/elements") => Authorized(req, remote, UiElements),
+                ("POST", "/ui/invoke") => await AuthorizedAsync(req, remote,
+                    () => UiActionAsync(req, UiAction.Invoke)),
+                ("POST", "/ui/set-value") => await AuthorizedAsync(req, remote,
+                    () => UiActionAsync(req, UiAction.SetValue)),
+                ("POST", "/ui/select") => await AuthorizedAsync(req, remote,
+                    () => UiActionAsync(req, UiAction.Select)),
+                ("POST", "/cursor/click") => await AuthorizedAsync(req, remote,
+                    () => PenActionAsync(req, PenAction.Click)),
+                ("POST", "/cursor/type") => await AuthorizedAsync(req, remote,
+                    () => PenActionAsync(req, PenAction.Type)),
+                ("POST", "/cursor/key") => await AuthorizedAsync(req, remote,
+                    () => PenActionAsync(req, PenAction.Key)),
                 _ when path is "/health" or "/pair" or "/info" or "/log"
-                        or "/screen/screenshot" or "/exec/powershell" or "/exec/run"
+                        or "/screen/screenshot" or "/screen/monitors"
+                        or "/exec/powershell" or "/exec/run"
                         or "/files/list" or "/files/read" or "/files/write"
                         or "/files/move" or "/files/delete" or "/files/trash"
                         or "/files/open" or "/apps/launch" or "/apps/processes"
                         or "/apps/close" or "/apps/kill"
                         or "/cursor/show" or "/cursor/hide"
                         or "/cursor/move" or "/cursor/ripple"
+                        or "/ui/elements" or "/ui/invoke"
+                        or "/ui/set-value" or "/ui/select"
+                        or "/cursor/click" or "/cursor/type"
+                        or "/cursor/key"
                     => (405, Error("Method not allowed.")),
                 _ => (404, Error("Not found."))
             };
@@ -897,6 +930,97 @@ internal sealed class ControlBridge : IDisposable
         return (200, Ok(new Dictionary<string, object?> { ["entries"] = entries }));
     }
 
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(
+        IntPtr hMonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(
+        System.Drawing.Point point, uint flags);
+
+    /// <summary>Detect monitors fresh on every call (screen 1 =
+    /// primary, screen 2 = next), so a monitor added or removed
+    /// during the session is seen immediately, never cached.</summary>
+    private IReadOnlyList<MonitorInfo> DetectMonitors()
+    {
+        var list = new List<MonitorInfo>();
+        foreach (var screen in System.Windows.Forms.Screen.AllScreens)
+        {
+            int dpi = 96;
+            try
+            {
+                IntPtr handle = MonitorFromPoint(
+                    new System.Drawing.Point(
+                        screen.Bounds.X + screen.Bounds.Width / 2,
+                        screen.Bounds.Y + screen.Bounds.Height / 2), 2);
+                if (handle != IntPtr.Zero &&
+                    GetDpiForMonitor(handle, 0, out uint dpiX, out _) == 0 &&
+                    dpiX > 0)
+                    dpi = (int)dpiX;
+            }
+            catch { /* DPI is informational; bounds still exact */ }
+            list.Add(new MonitorInfo(
+                Index: 0,
+                Bounds: new RectI(screen.Bounds.X, screen.Bounds.Y,
+                    screen.Bounds.Width, screen.Bounds.Height),
+                WorkArea: new RectI(screen.WorkingArea.X,
+                    screen.WorkingArea.Y, screen.WorkingArea.Width,
+                    screen.WorkingArea.Height),
+                Primary: screen.Primary,
+                Dpi: dpi));
+        }
+        var ordered = MonitorLogic.Order(list);
+        string fingerprint = MonitorLogic.Fingerprint(ordered);
+        string? previous;
+        lock (_gate)
+        {
+            previous = _monitorFingerprint;
+            _monitorFingerprint = fingerprint;
+        }
+        if (previous is not null && previous != fingerprint)
+        {
+            // Layout changed mid-session: element references and
+            // cursor positions from the old layout are invalid.
+            _semanticUi.Clear();
+            lock (_gate) _captureMonitorFingerprint = null;
+            try { CursorRequested?.Invoke(CursorAction.Hide, null, null); }
+            catch { }
+            WriteAudit("monitors_changed",
+                ("count", ordered.Count), ("layout", fingerprint));
+        }
+        return ordered;
+    }
+
+    private static Dictionary<string, object?> MonitorJson(MonitorInfo m) =>
+        new()
+        {
+            ["index"] = m.Index,
+            ["primary"] = m.Primary,
+            ["x"] = m.Bounds.X, ["y"] = m.Bounds.Y,
+            ["width"] = m.Bounds.Width, ["height"] = m.Bounds.Height,
+            ["workArea"] = new Dictionary<string, object?>
+            {
+                ["x"] = m.WorkArea.X, ["y"] = m.WorkArea.Y,
+                ["width"] = m.WorkArea.Width,
+                ["height"] = m.WorkArea.Height
+            },
+            ["dpi"] = m.Dpi,
+            ["scalePercent"] = m.ScalePercent
+        };
+
+    private (int, object) Monitors()
+    {
+        if (PrivacyGate(_infoLimiter, "monitors") is { } gate) return gate;
+        var monitors = DetectMonitors();
+        return (200, Ok(new Dictionary<string, object?>
+        {
+            ["count"] = monitors.Count,
+            ["monitors"] = monitors.Select(
+                m => (object)MonitorJson(m)).ToList()
+        }));
+    }
+
     private (int, object) Screenshot()
     {
         var bounds = SystemInformation.VirtualScreen;
@@ -912,11 +1036,16 @@ internal sealed class ControlBridge : IDisposable
         if (PrivacyGate(_screenshotLimiter, "screenshot",
                 ("width", bounds.Width), ("height", bounds.Height)) is { } gate)
             return gate;
+        var monitors = DetectMonitors();
         return (200, Ok(new Dictionary<string, object?>
         {
             ["pngBase64"] = Convert.ToBase64String(ms.ToArray()),
             ["width"] = bounds.Width,
-            ["height"] = bounds.Height
+            ["height"] = bounds.Height,
+            ["originX"] = bounds.X,
+            ["originY"] = bounds.Y,
+            ["monitors"] = monitors.Select(
+                m => (object)MonitorJson(m)).ToList()
         }));
     }
 
@@ -953,10 +1082,14 @@ internal sealed class ControlBridge : IDisposable
             return (400, Error("Missing \"x\" / \"y\"."));
         if (x is not null && y is not null)
         {
-            var vs = System.Windows.Forms.SystemInformation.VirtualScreen;
-            var bounds = new RectI(vs.X, vs.Y, vs.Width, vs.Height);
-            if (!CursorPolicy.IsPointAllowed(x.Value, y.Value, bounds))
-                return (400, Error("Point is outside the virtual desktop."));
+            // Validate against the monitors detected right now:
+            // dead zones between displays are refused, and a
+            // removed monitor's area stops being valid instantly.
+            var monitors = DetectMonitors();
+            if (!MonitorLogic.IsPointOnAnyMonitor(
+                    monitors, x.Value, y.Value))
+                return (400, Error(
+                    "Point is not on any detected monitor."));
         }
         bool handled = false;
         try { handled = CursorRequested?.Invoke(action, x, y) ?? false; }
@@ -978,6 +1111,363 @@ internal sealed class ControlBridge : IDisposable
         {
             ["action"] = action.ToString().ToLowerInvariant(),
             ["x"] = x, ["y"] = y
+        }));
+    }
+
+
+    /// <summary>Stage-1 semantic capture: actionable UIA elements of
+    /// the foreground window, ids bound to this capture. Privacy
+    /// gate first (rate limit + audit before data returns); element
+    /// values are never returned, password fields are flagged
+    /// blocked, Mem's own window is refused outright.</summary>
+    private (int, object) UiElements()
+    {
+        if (PrivacyGate(_uiCaptureLimiter, "ui_elements") is { } gate)
+            return gate;
+        var monitors = DetectMonitors();
+        var capture = _semanticUi.Capture(out string error);
+        if (capture is null)
+            return (409, Error(error));
+        lock (_gate)
+            _captureMonitorFingerprint =
+                MonitorLogic.Fingerprint(monitors);
+        var elements = capture.Elements.Select(e =>
+            (object)new Dictionary<string, object?>
+            {
+                ["id"] = e.Id,
+                ["name"] = e.Name,
+                ["automationId"] = e.AutomationId,
+                ["controlType"] = e.ControlType,
+                ["x"] = e.Bounds.X, ["y"] = e.Bounds.Y,
+                ["width"] = e.Bounds.Width, ["height"] = e.Bounds.Height,
+                ["enabled"] = e.Enabled,
+                ["isPassword"] = e.IsPassword,
+                ["patterns"] = e.Patterns,
+                ["monitor"] = MonitorLogic.IndexForPoint(monitors,
+                    e.Bounds.X + e.Bounds.Width / 2,
+                    e.Bounds.Y + e.Bounds.Height / 2),
+                ["policy"] = e.InvokeDecision.ToString().ToLowerInvariant()
+            }).ToList();
+        return (200, Ok(new Dictionary<string, object?>
+        {
+            ["captureId"] = capture.CaptureId,
+            ["windowTitle"] = capture.WindowTitle,
+            ["processName"] = capture.ProcessName,
+            ["monitors"] = monitors.Select(
+                m => (object)MonitorJson(m)).ToList(),
+            ["elements"] = elements
+        }));
+    }
+
+    /// <summary>Stage-1 semantic action (invoke / set-value / select).
+    /// One policy gate (UiPolicy) for every path: password, consent,
+    /// payment and 2FA controls are hard-blocked; destructive or
+    /// committing labels need a local confirmation every time
+    /// (ConfirmKind.Always, Enter never approves). The overlay
+    /// cursor moves to the element with a ripple before the pattern
+    /// runs, the audit entry (never the typed text) is written
+    /// before execution, and identity is re-verified at run time.</summary>
+    private async Task<(int, object)> UiActionAsync(
+        Request req, UiAction action)
+    {
+        if (req.Oversized || req.Body.Length > MaxBodyBytes)
+            return (413, Error("Request body too large."));
+        if (!_uiActionLimiter.TryAcquire(DateTimeOffset.Now, out int retry))
+            return (429, Error(
+                $"Too many UI actions. Try again in {retry} seconds."));
+        string? elementId;
+        string? text = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(req.Body);
+            var root = doc.RootElement;
+            elementId = root.TryGetProperty("elementId", out var id)
+                ? id.GetString() : null;
+            if (action == UiAction.SetValue)
+                text = root.TryGetProperty("text", out var t)
+                    ? t.GetString() : null;
+        }
+        catch
+        {
+            return (400, Error(
+                "Body must be JSON: {\"elementId\": \"c1-e0\"} " +
+                "(plus \"text\" for set-value)."));
+        }
+        if (action == UiAction.SetValue && text is null)
+            return (400, Error("Missing \"text\"."));
+        if (text is { Length: > 10_000 })
+            return (413, Error("Text too long (max 10000 characters)."));
+
+        var monitorsNow = DetectMonitors();
+        string? captureFingerprint;
+        lock (_gate) captureFingerprint = _captureMonitorFingerprint;
+        if (captureFingerprint is not null &&
+            captureFingerprint != MonitorLogic.Fingerprint(monitorsNow))
+            return (409, Error(
+                "Monitor layout changed since capture. Capture again."));
+        var info = _semanticUi.Resolve(elementId, out string resolveError);
+        if (info is null)
+            return (409, Error(resolveError));
+        if (!info.Enabled)
+            return (409, Error("Element is disabled."));
+
+        var decision = UiPolicy.Classify(info.Name, info.AutomationId,
+            null, info.IsPassword, isOwnProcess: false, action);
+        string actionName = action switch
+        {
+            UiAction.Invoke => "invoke",
+            UiAction.SetValue => "set_value",
+            _ => "select"
+        };
+        if (decision == UiDecision.Block)
+        {
+            WriteFailureAudit($"ui_blocked:{actionName}", "ui_blocked",
+                ("action", actionName), ("element", info.Name));
+            return (403, Error(
+                "Blocked by policy: password, consent, payment and " +
+                "2FA controls are never driven semantically."));
+        }
+        if (decision == UiDecision.Confirm)
+        {
+            var denied = await ConfirmAsync(
+                "Confirm UI action",
+                $"The assistant wants to {actionName.Replace('_', ' ')} " +
+                $"\"{info.Name}\" ({info.ControlType}). " +
+                "This looks destructive or committing.",
+                $"Element {info.Id} at {info.Bounds.X},{info.Bounds.Y}",
+                ConfirmKind.Always);
+            if (denied is not null) return denied.Value;
+        }
+        if (SessionEndedError() is { } ended) return ended;
+
+        // Audit before execution, fail closed; typed text is never
+        // logged, only its length.
+        if (!WriteAudit("ui_" + actionName,
+                ("element", info.Name),
+                ("controlType", info.ControlType),
+                ("elementId", info.Id),
+                ("textLength", text?.Length)))
+            return (500, Error(
+                "The audit log could not be written; the action " +
+                "was refused."));
+
+        // Ripple-only intent at the element center (cursor hidden
+        // by default since 4.0.17), a beat for fadhel to see it,
+        // then the pattern runs. His real mouse never moves.
+        int cx = info.Bounds.X + info.Bounds.Width / 2;
+        int cy = info.Bounds.Y + info.Bounds.Height / 2;
+        try
+        {
+            CursorRequested?.Invoke(CursorAction.Ripple, cx, cy);
+        }
+        catch { /* overlay is presentation; policy already passed */ }
+        await Task.Delay(300);
+        if (SessionEndedError() is { } endedLate) return endedLate;
+
+        bool ok = false;
+        string execError = "";
+        var run = Task.Run(() =>
+            _semanticUi.Execute(info.Id, action, text, out execError));
+        if (await Task.WhenAny(run, Task.Delay(10_000)) == run)
+            ok = run.Result;
+        else
+            return (504, Error(
+                "UI action timed out; it may still complete in the " +
+                "target app. Re-capture before retrying."));
+        if (!ok)
+            return (409, Error(execError));
+        return (200, Ok(new Dictionary<string, object?>
+        {
+            ["action"] = actionName,
+            ["elementId"] = info.Id,
+            ["element"] = info.Name,
+            ["monitor"] = MonitorLogic.IndexForPoint(monitorsNow,
+                info.Bounds.X + info.Bounds.Width / 2,
+                info.Bounds.Y + info.Bounds.Height / 2)
+        }));
+    }
+
+    /// <summary>Stage-2 synthetic pen (click / type / key). Click
+    /// is a PT_PEN tap that never moves the owner's mouse; type/key
+    /// are injected keyboard input into the foreground window.
+    /// One policy gate (PenPolicy): Mem's own window, consent /
+    /// credential processes, and consent/payment/2FA-titled windows
+    /// are hard-blocked; keys are an allowlist. Click coordinates
+    /// must be on a detected monitor and occlusion-clear (the root
+    /// window at the point IS the foreground root), the overlay
+    /// cursor shows intent with a ripple first, the owner's recent
+    /// input makes us yield, identity is re-verified after the
+    /// visual beat, and the audit entry (text length only, never
+    /// the text) is written before injection, fail-closed.</summary>
+    private async Task<(int, object)> PenActionAsync(
+        Request req, PenAction action)
+    {
+        if (req.Oversized || req.Body.Length > MaxBodyBytes)
+            return (413, Error("Request body too large."));
+        if (!_penLimiter.TryAcquire(DateTimeOffset.Now, out int retry))
+            return (429, Error(
+                $"Too many pen actions. Try again in {retry} seconds."));
+        int? x = null, y = null;
+        string? text = null, keyName = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(req.Body);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("x", out var xv) &&
+                xv.ValueKind == JsonValueKind.Number)
+                x = xv.GetInt32();
+            if (root.TryGetProperty("y", out var yv) &&
+                yv.ValueKind == JsonValueKind.Number)
+                y = yv.GetInt32();
+            text = root.TryGetProperty("text", out var t)
+                ? t.GetString() : null;
+            keyName = root.TryGetProperty("key", out var k)
+                ? k.GetString() : null;
+        }
+        catch
+        {
+            return (400, Error(
+                "Body must be JSON: {\"x\":0,\"y\":0} for click, " +
+                "{\"text\":\"...\"} for type, {\"key\":\"enter\"} " +
+                "for key."));
+        }
+        string actionName = action.ToString().ToLowerInvariant();
+        ushort virtualKey = 0;
+        bool needsCtrl = false;
+        switch (action)
+        {
+            case PenAction.Click when x is null || y is null:
+                return (400, Error("Missing \"x\" / \"y\"."));
+            case PenAction.Type when !PenPolicy.IsTypeTextAllowed(text):
+                return (400, Error(
+                    $"Text must be 1-{PenPolicy.MaxTypeChars} " +
+                    "characters without control characters."));
+            case PenAction.Key when !PenPolicy.TryParseKey(
+                    keyName, out virtualKey, out needsCtrl):
+                return (400, Error(
+                    "Key is not allowlisted. Allowed: enter, " +
+                    "escape, tab, backspace, delete, space, arrows, " +
+                    "home, end, pageup, pagedown, ctrl+a/c/v/x/z/y/s/f."));
+        }
+
+        var monitors = DetectMonitors();
+        int? monitor = null;
+        if (action == PenAction.Click)
+        {
+            monitor = MonitorLogic.IndexForPoint(
+                monitors, x!.Value, y!.Value);
+            if (monitor is null)
+                return (400, Error(
+                    "Point is not on any detected monitor."));
+        }
+
+        var foreground = PenInput.Foreground();
+        if (foreground is null)
+            return (409, Error("No foreground window."));
+        if (PenPolicy.ClassifyWindow(foreground.Title,
+                foreground.ProcessName, foreground.IsOwnProcess)
+            == UiDecision.Block)
+        {
+            WriteFailureAudit($"pen_blocked:{actionName}", "pen_blocked",
+                ("action", actionName),
+                ("process", foreground.ProcessName));
+            return (403, Error(
+                "Blocked by policy: Mem's own window and consent, " +
+                "credential, payment and 2FA windows are never " +
+                "driven by the pen."));
+        }
+        if (action == PenAction.Click &&
+            !PenPolicy.IsOcclusionClear(
+                foreground.Root.ToInt64(),
+                PenInput.RootAtPoint(x!.Value, y!.Value).ToInt64()))
+            return (409, Error(
+                "Point is occluded or belongs to a background " +
+                "window. Bring the target window forward first."));
+        if (PenPolicy.ShouldYield(PenInput.NowTick(),
+                PenInput.LastInputTick(), _lastOwnInputTick))
+            return (409, Error(
+                "Owner input detected just now; yielding. " +
+                "Re-check the screen before retrying."));
+
+        if (!WriteAudit("pen_" + actionName,
+                ("x", x), ("y", y), ("monitor", monitor),
+                ("process", foreground.ProcessName),
+                ("textLength", text?.Length),
+                ("key", action == PenAction.Key ? keyName : null)))
+            return (500, Error(
+                "The audit log could not be written; the action " +
+                "was refused."));
+
+        // Ripple-only intent before acting (cursor hidden by
+        // default since 4.0.17): click ripples at the point;
+        // type/key have no point, so it ripples where it is.
+        try
+        {
+            if (action == PenAction.Click)
+                CursorRequested?.Invoke(
+                    CursorAction.Ripple, x, y);
+            else
+                CursorRequested?.Invoke(
+                    CursorAction.Ripple, null, null);
+        }
+        catch { /* overlay is presentation; policy already passed */ }
+        await Task.Delay(300);
+        if (SessionEndedError() is { } ended) return ended;
+
+        // Re-verify at execution time: same foreground window,
+        // still occlusion-clear, owner still not fighting us.
+        var foregroundNow = PenInput.Foreground();
+        if (foregroundNow is null ||
+            foregroundNow.Root != foreground.Root)
+            return (409, Error(
+                "Foreground window changed; action aborted. " +
+                "Re-check the screen before retrying."));
+        if (action == PenAction.Click &&
+            !PenPolicy.IsOcclusionClear(
+                foregroundNow.Root.ToInt64(),
+                PenInput.RootAtPoint(x!.Value, y!.Value).ToInt64()))
+            return (409, Error(
+                "Point became occluded; click aborted."));
+        if (PenPolicy.ShouldYield(PenInput.NowTick(),
+                PenInput.LastInputTick(), _lastOwnInputTick))
+            return (409, Error(
+                "Owner input detected; yielding. " +
+                "Re-check the screen before retrying."));
+
+        string execError = "";
+        var run = Task.Run(() =>
+        {
+            string tapError;
+            bool result = action switch
+            {
+                PenAction.Click => PenInput.Tap(
+                    x!.Value, y!.Value, out tapError),
+                PenAction.Type => PenInput.TypeText(
+                    text!, out tapError),
+                _ => PenInput.PressKey(
+                    virtualKey, needsCtrl, out tapError)
+            };
+            execError = tapError;
+            return result;
+        });
+        bool ok;
+        if (await Task.WhenAny(run, Task.Delay(10_000)) == run)
+            ok = run.Result;
+        else
+            return (504, Error(
+                "Pen action timed out; it may still complete. " +
+                "Re-check the screen before retrying."));
+        _lastOwnInputTick = PenInput.NowTick();
+        if (!ok)
+            return (409, Error(execError));
+        return (200, Ok(new Dictionary<string, object?>
+        {
+            ["action"] = actionName,
+            ["x"] = x, ["y"] = y,
+            ["monitor"] = monitor,
+            ["process"] = foreground.ProcessName,
+            ["textLength"] = text?.Length,
+            ["key"] = action == PenAction.Key ? keyName : null
         }));
     }
 

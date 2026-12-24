@@ -5,10 +5,11 @@ using System.Runtime.InteropServices;
 namespace Mem;
 
 /// <summary>
-/// Stage-0 second cursor: a presentational, click-through overlay
-/// arrow (white with a blue-to-violet gradient glow and a click
-/// ripple, no name card — fadhel's chosen shape, 24 Dec 2026).
-/// It only points: it never clicks, types, or moves his real mouse.
+/// Second-cursor overlay: click-through and hidden by default
+/// (fadhel's choice, 24 Dec 2026). Pen clicks and semantic UI
+/// actions show only an expanding ripple at the click point, then
+/// it hides again; the arrow/glow appears only after an explicit
+/// /cursor/show. It never moves his real mouse.
 /// Visible only while a control session is active; the bridge hides
 /// it the moment the session stops, locks, or expires.
 ///
@@ -32,6 +33,7 @@ internal sealed class CursorOverlay : Form
     private bool _moving;
     private DateTime? _rippleStart;
     private bool _shownOnce;
+    private bool _arrowVisible; // explicit /cursor/show only
 
     public CursorOverlay()
     {
@@ -95,6 +97,7 @@ internal sealed class CursorOverlay : Form
 
     public void ShowAt(Point? tip)
     {
+        _arrowVisible = true;
         if (tip is { } p && !_shownOnce) PlaceAt(p);
         else if (tip is { } q) MoveTo(q);
         if (!Visible) { CreateControl(); Render(); Show(); }
@@ -104,6 +107,9 @@ internal sealed class CursorOverlay : Form
 
     public void MoveTo(Point tip)
     {
+        // Hidden by default: moving only records the point; the
+        // arrow appears solely after an explicit ShowAt.
+        if (!_arrowVisible) { PlaceAt(tip); _shownOnce = true; return; }
         if (!Visible) { PlaceAt(tip); CreateControl(); Render(); Show(); _shownOnce = true; return; }
         _from = _tip;
         _to = tip;
@@ -114,8 +120,12 @@ internal sealed class CursorOverlay : Form
 
     public void Ripple(Point? tip)
     {
-        if (tip is { } p) MoveTo(p);
-        if (!Visible) ShowAt(tip);
+        // Ripple-only by default: place at the point, show just the
+        // expanding ring, and Tick hides the window when it ends
+        // (unless the arrow was explicitly shown).
+        if (tip is { } p) PlaceAt(p);
+        _shownOnce = true;
+        if (!Visible) { CreateControl(); Show(); }
         _rippleStart = DateTime.UtcNow;
         _timer.Start();
         Render();
@@ -124,6 +134,7 @@ internal sealed class CursorOverlay : Form
     public void HideCursor()
     {
         _timer.Stop();
+        _arrowVisible = false;
         _moving = false;
         _rippleStart = null;
         if (Visible) Hide();
@@ -152,7 +163,11 @@ internal sealed class CursorOverlay : Form
             else busy = true;
         }
         Render();
-        if (!busy && !_moving && _rippleStart is null) _timer.Stop();
+        if (!busy && !_moving && _rippleStart is null)
+        {
+            _timer.Stop();
+            if (!_arrowVisible && Visible) Hide();
+        }
     }
 
     private void Draw(Graphics g)
@@ -160,6 +175,12 @@ internal sealed class CursorOverlay : Form
         g.SmoothingMode = SmoothingMode.AntiAlias;
         float s = DeviceDpi / 96f;
         float tip = TipInset * s;
+
+        if (!_arrowVisible)
+        {
+            DrawRipple(g, s, tip);
+            return;
+        }
 
         // Presence glow: blue-to-violet radial halo behind the arrow.
         using (var glowPath = new GraphicsPath())
@@ -174,17 +195,7 @@ internal sealed class CursorOverlay : Form
             g.FillPath(glow, glowPath);
         }
 
-        // Click ripple: expanding ring from the tip.
-        if (_rippleStart is { } start)
-        {
-            double t = Math.Min(1,
-                (DateTime.UtcNow - start).TotalMilliseconds / 550.0);
-            float r = (float)(6 + 30 * t) * s;
-            int alpha = (int)(200 * (1 - t));
-            using var pen = new Pen(
-                Color.FromArgb(alpha, 150, 120, 255), 2.5f * s);
-            g.DrawEllipse(pen, tip - r, tip - r, r * 2, r * 2);
-        }
+        DrawRipple(g, s, tip);
 
         // Arrow: white body, blue-to-violet gradient outline, dark
         // under-stroke so it holds contrast on light and dark content.
@@ -214,6 +225,18 @@ internal sealed class CursorOverlay : Form
         float d = 7 * s;
         using var dot = new SolidBrush(Color.FromArgb(255, 90, 160, 255));
         g.FillEllipse(dot, tip + 20 * s, tip + 27 * s, d, d);
+    }
+
+    private void DrawRipple(Graphics g, float s, float tip)
+    {
+        if (_rippleStart is not { } start) return;
+        double t = Math.Min(1,
+            (DateTime.UtcNow - start).TotalMilliseconds / 550.0);
+        float r = (float)(6 + 30 * t) * s;
+        int alpha = (int)(200 * (1 - t));
+        using var pen = new Pen(
+            Color.FromArgb(alpha, 150, 120, 255), 2.5f * s);
+        g.DrawEllipse(pen, tip - r, tip - r, r * 2, r * 2);
     }
 
     // ---- UpdateLayeredWindow per-pixel alpha rendering ----

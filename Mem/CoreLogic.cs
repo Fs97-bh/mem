@@ -771,3 +771,277 @@ internal static class TempScriptFile
         try { File.Delete(path); } catch { }
     }
 }
+
+/// <summary>Semantic UI action kinds (stage 1). There is still no
+/// raw click/type: every action goes through a UIA pattern on an
+/// element bound to one capture.</summary>
+internal enum UiAction { Invoke, SetValue, Select }
+
+internal enum UiDecision { Allow, Confirm, Block }
+
+/// <summary>
+/// One policy gate for every semantic UI action (stage 1), pure so
+/// Mem.Tests can exercise it anywhere. Labels are block/confirm
+/// signals only, never allow signals: an app can label a pay button
+/// "Cancel", so absence of a bad label is not proof of safety — the
+/// session, capture binding, audit and rate limits carry the rest.
+/// Hard block: password fields, consent/payment/2FA controls, and
+/// Mem's own process. Confirm (local dialog, every time, Enter
+/// never approves): destructive or committing labels.
+/// </summary>
+internal static class UiPolicy
+{
+    // Substring phrases (long enough to be unambiguous).
+    private static readonly string[] BlockPhrases =
+    {
+        "password", "passcode", "verification code", "one-time code",
+        "one time code", "two-factor", "two factor", "authenticator",
+        "checkout", "card number", "credit card", "debit card",
+        "security code", "user account control", "windows security",
+        "كلمة المرور", "رمز التحقق", "بطاقة الائتمان", "الدفع الآن"
+    };
+
+    // Whole-token words (short words that hide inside other words:
+    // "pay" in "display", "pin" in "shipping").
+    private static readonly string[] BlockWords =
+    {
+        "pay", "payment", "purchase", "buy", "cvv", "cvc", "otp",
+        "2fa", "pin", "consent"
+    };
+
+    private static readonly string[] ConfirmPhrases =
+    {
+        "uninstall", "sign out", "log out", "shut down", "factory reset",
+        "إلغاء التثبيت", "تسجيل الخروج"
+    };
+
+    private static readonly string[] ConfirmWords =
+    {
+        "delete", "remove", "format", "erase", "wipe", "destroy",
+        "discard", "overwrite", "shutdown", "restart", "send",
+        "submit", "post", "حذف", "إزالة", "تهيئة", "مسح", "إرسال"
+    };
+
+    private static bool ContainsPhrase(string text, string phrase) =>
+        text.Contains(phrase, StringComparison.OrdinalIgnoreCase);
+
+    private static bool ContainsWord(string text, string word)
+    {
+        int start = 0;
+        while (start < text.Length)
+        {
+            int at = text.IndexOf(word, start,
+                StringComparison.OrdinalIgnoreCase);
+            if (at < 0) return false;
+            bool leftOk = at == 0 || !char.IsLetterOrDigit(text[at - 1]);
+            int end = at + word.Length;
+            bool rightOk = end >= text.Length ||
+                           !char.IsLetterOrDigit(text[end]);
+            if (leftOk && rightOk) return true;
+            start = at + 1;
+        }
+        return false;
+    }
+
+    /// <summary>Classify one element for one action. isOwnProcess and
+    /// isPassword come from UIA/process identity, not from labels.</summary>
+    public static UiDecision Classify(
+        string? name, string? automationId, string? windowTitle,
+        bool isPassword, bool isOwnProcess, UiAction action)
+    {
+        if (isOwnProcess) return UiDecision.Block;
+        if (isPassword) return UiDecision.Block;
+        string label = $"{name} {automationId}";
+        string window = windowTitle ?? "";
+        foreach (string phrase in BlockPhrases)
+            if (ContainsPhrase(label, phrase) ||
+                ContainsPhrase(window, phrase))
+                return UiDecision.Block;
+        foreach (string word in BlockWords)
+            if (ContainsWord(label, word))
+                return UiDecision.Block;
+        // Writing into a field is committing when the field itself is
+        // labelled for sending/submitting; plain fields stay allowed.
+        foreach (string phrase in ConfirmPhrases)
+            if (ContainsPhrase(label, phrase))
+                return UiDecision.Confirm;
+        foreach (string word in ConfirmWords)
+            if (ContainsWord(label, word))
+                return UiDecision.Confirm;
+        return UiDecision.Allow;
+    }
+
+    /// <summary>Element ids are bound to one capture: "c{capture}-e{n}".
+    /// A stale capture id never resolves.</summary>
+    public static bool TryParseElementId(
+        string? elementId, int currentCapture, out int index)
+    {
+        index = -1;
+        if (string.IsNullOrWhiteSpace(elementId)) return false;
+        string[] parts = elementId.Trim().Split('-');
+        if (parts.Length != 2) return false;
+        if (!parts[0].StartsWith('c') || !parts[1].StartsWith('e'))
+            return false;
+        if (!int.TryParse(parts[0][1..], out int capture) ||
+            capture != currentCapture)
+            return false;
+        return int.TryParse(parts[1][1..], out index) && index >= 0;
+    }
+}
+
+/// <summary>One detected monitor. Index is 1-based, primary first,
+/// so "screen 1" is always the primary display and "screen 2" the
+/// next one left-to-right/top-to-bottom. Bounds/work area are
+/// physical pixels in virtual-desktop space.</summary>
+internal sealed record MonitorInfo(
+    int Index, RectI Bounds, RectI WorkArea, bool Primary, int Dpi)
+{
+    public int ScalePercent => Dpi * 100 / 96;
+}
+
+/// <summary>
+/// Pure monitor logic: ordering, point-to-monitor lookup, and a
+/// fingerprint so a monitor added/removed/rescaled during a session
+/// is detected and stale element captures are refused instead of
+/// acting on a layout that no longer exists.
+/// </summary>
+internal static class MonitorLogic
+{
+    /// <summary>Primary first, then by X then Y; assigns 1-based
+    /// indexes. Input indexes are ignored.</summary>
+    public static IReadOnlyList<MonitorInfo> Order(
+        IEnumerable<MonitorInfo> monitors) =>
+        monitors
+            .OrderByDescending(m => m.Primary)
+            .ThenBy(m => m.Bounds.X)
+            .ThenBy(m => m.Bounds.Y)
+            .Select((m, i) => m with { Index = i + 1 })
+            .ToList();
+
+    /// <summary>1-based index of the monitor containing the point,
+    /// or null when the point is in a dead zone of the virtual
+    /// desktop (between monitors of different heights/offsets).</summary>
+    public static int? IndexForPoint(
+        IReadOnlyList<MonitorInfo> monitors, int x, int y)
+    {
+        foreach (var m in monitors)
+            if (x >= m.Bounds.X && x < m.Bounds.Right &&
+                y >= m.Bounds.Y && y < m.Bounds.Bottom)
+                return m.Index;
+        return null;
+    }
+
+    public static bool IsPointOnAnyMonitor(
+        IReadOnlyList<MonitorInfo> monitors, int x, int y) =>
+        IndexForPoint(monitors, x, y) is not null;
+
+    /// <summary>Stable fingerprint of the whole layout: count,
+    /// bounds, primary flag and DPI per monitor.</summary>
+    public static string Fingerprint(IReadOnlyList<MonitorInfo> monitors) =>
+        string.Join(";", monitors.Select(m =>
+            $"{m.Index}:{m.Bounds.X},{m.Bounds.Y}," +
+            $"{m.Bounds.Width}x{m.Bounds.Height}," +
+            $"{(m.Primary ? "P" : "-")},{m.Dpi}"));
+}
+
+/// <summary>Stage-2 synthetic pen actions. Click is a pen tap at
+/// coordinates (the owner's mouse never moves); type/key are
+/// injected keyboard input into the foreground window only.</summary>
+internal enum PenAction { Click, Type, Key }
+
+/// <summary>
+/// One policy gate for the synthetic pen (stage 2), pure so tests
+/// run anywhere. Hard block: Mem's own process, consent/credential
+/// processes, and windows whose title carries consent/payment/2FA
+/// signals (UiPolicy block phrases applied to the title). Keys are
+/// an allowlist: editing/navigation keys and a few Ctrl editing
+/// combos; Alt/Win combos, function-key shortcuts that close or
+/// switch windows, and anything unlisted are refused, never
+/// confirmed into existence. Enter is an explicit allowed key —
+/// it still cannot approve a Mem dialog, because pen/keyboard
+/// actions are hard-blocked while Mem is foreground and the dialog
+/// itself defaults to Deny with no AcceptButton.
+/// </summary>
+internal static class PenPolicy
+{
+    public const int MaxTypeChars = 2000;
+
+    private static readonly HashSet<string> BlockedProcesses = new(
+        StringComparer.OrdinalIgnoreCase)
+    { "consent", "CredentialUIBroker", "LogonUI" };
+
+    public static bool IsBlockedProcess(string? processName) =>
+        processName is not null && BlockedProcesses.Contains(processName);
+
+    /// <summary>Window-level decision for any pen action.</summary>
+    public static UiDecision ClassifyWindow(
+        string? windowTitle, string? processName, bool isOwnProcess)
+    {
+        if (isOwnProcess || IsBlockedProcess(processName))
+            return UiDecision.Block;
+        // Reuse the stage-1 gate on the title alone: block phrases
+        // (password, verification code, checkout, UAC...) block;
+        // confirm words in a title do not confirm a coordinate
+        // click, because the title is not the clicked control.
+        var decision = UiPolicy.Classify(
+            null, null, windowTitle, isPassword: false,
+            isOwnProcess: false, UiAction.Invoke);
+        return decision == UiDecision.Block
+            ? UiDecision.Block : UiDecision.Allow;
+    }
+
+    /// <summary>Typed text: bounded, no control characters except
+    /// newline/tab (sent as Enter/Tab presses).</summary>
+    public static bool IsTypeTextAllowed(string? text) =>
+        text is { Length: > 0 and <= MaxTypeChars } &&
+        text.All(c => c is '\n' or '\t' || !char.IsControl(c));
+
+    // Virtual-key codes for the allowlisted keys.
+    private static readonly Dictionary<string, ushort> Keys = new(
+        StringComparer.OrdinalIgnoreCase)
+    {
+        ["enter"] = 0x0D, ["escape"] = 0x1B, ["tab"] = 0x09,
+        ["backspace"] = 0x08, ["delete"] = 0x2E, ["space"] = 0x20,
+        ["left"] = 0x25, ["up"] = 0x26, ["right"] = 0x27,
+        ["down"] = 0x28, ["home"] = 0x24, ["end"] = 0x23,
+        ["pageup"] = 0x21, ["pagedown"] = 0x22,
+        ["ctrl+a"] = 0x41, ["ctrl+c"] = 0x43, ["ctrl+v"] = 0x56,
+        ["ctrl+x"] = 0x58, ["ctrl+z"] = 0x5A, ["ctrl+y"] = 0x59,
+        ["ctrl+s"] = 0x53, ["ctrl+f"] = 0x46,
+    };
+
+    /// <summary>Parse an allowlisted key name. ctrl combos report
+    /// needsCtrl; everything else (alt+f4, win, f-keys, bare
+    /// letters) is refused.</summary>
+    public static bool TryParseKey(
+        string? name, out ushort virtualKey, out bool needsCtrl)
+    {
+        virtualKey = 0;
+        needsCtrl = false;
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        string key = name.Trim().ToLowerInvariant();
+        if (!Keys.TryGetValue(key, out virtualKey)) return false;
+        needsCtrl = key.StartsWith("ctrl+", StringComparison.Ordinal);
+        return true;
+    }
+
+    /// <summary>Yield to the owner: if the last system input was
+    /// very recent and was not our own injection, the owner is
+    /// actively using the machine — abort instead of fighting him
+    /// for the same window. Ticks are millisecond tick counts.</summary>
+    public static bool ShouldYield(
+        long nowTick, long lastInputTick, long lastOwnInputTick)
+    {
+        long age = nowTick - lastInputTick;
+        if (age < 0 || age >= 700) return false;
+        // Our own injection also updates last-input; ignore it.
+        return Math.Abs(lastInputTick - lastOwnInputTick) > 150;
+    }
+
+    /// <summary>Occlusion verdict, pure: the window actually at the
+    /// point (its root) must be the foreground window's root, or
+    /// the tap would land on an occluder / background window.</summary>
+    public static bool IsOcclusionClear(
+        long foregroundRoot, long pointRoot) =>
+        foregroundRoot != 0 && foregroundRoot == pointRoot;
+}

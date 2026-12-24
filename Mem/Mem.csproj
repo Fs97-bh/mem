@@ -11,8 +11,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Mem</AssemblyName>
     <RootNamespace>Mem</RootNamespace>
-    <Version>4.0.14</Version>
-    <ApplicationIcon Condition="Exists('app.ico')">app.ico</ApplicationIcon>
+    <Version>4.0.17</Version>
+    <ApplicationIcon>app.ico</ApplicationIcon>
     <!-- Single-file self-contained publish; native libraries MUST be embedded
          so WebView2Loader.dll is present at runtime. -->
     <PublishSingleFile>true</PublishSingleFile>
@@ -23,6 +23,9 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
+    <!-- UI Automation client for the stage-1 semantic cursor.
+         Framework reference only: no WPF UI, no new package. -->
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
   </ItemGroup>
 
   <!-- WinForms app: drop the WPF reference the WebView2 package adds (MSB3277). -->
