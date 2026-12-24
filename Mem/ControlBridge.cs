@@ -60,6 +60,14 @@ internal sealed class ControlBridge : IDisposable
     private bool _pairingInProgress;
     private readonly SessionExemptions _exemptions = new();
     private readonly PairingRateLimiter _pairLimiter = new();
+    // Per-action budgets for privacy-sensitive reads (per minute).
+    private readonly SlidingWindowLimiter _screenshotLimiter = new(60, TimeSpan.FromMinutes(1));
+    private readonly SlidingWindowLimiter _fileReadLimiter = new(120, TimeSpan.FromMinutes(1));
+    private readonly SlidingWindowLimiter _processLimiter = new(60, TimeSpan.FromMinutes(1));
+    private readonly SlidingWindowLimiter _infoLimiter = new(60, TimeSpan.FromMinutes(1));
+    private readonly SlidingWindowLimiter _cursorLimiter = new(600, TimeSpan.FromMinutes(1));
+    private DateTimeOffset _lastCursorAudit = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastActivity;
     private readonly AuditFailureAggregator _failureAudit = new();
     private string? _lastFailure;
     private bool _warnedTwoMinutes;
@@ -72,6 +80,12 @@ internal sealed class ControlBridge : IDisposable
 
     /// <summary>Whether execution confirmations are reduced to once per session.</summary>
     public Func<bool> ReduceConfirmations { get; set; } = () => true;
+
+    /// <summary>Signal-only second cursor (stage 0): the UI shows,
+    /// hides, moves, or ripples a presentational overlay. It never
+    /// clicks, types, or moves the owner's mouse. (action, x, y) ->
+    /// handled. Called on a background thread; the UI marshals.</summary>
+    public Func<CursorAction, int?, int?, bool>? CursorRequested { get; set; }
 
     /// <summary>Whether Mem itself runs elevated; shown as a warning in
     /// every confirmation dialog so approval is never uninformed.</summary>
@@ -205,9 +219,15 @@ internal sealed class ControlBridge : IDisposable
             _pairingInProgress = false;
             _exemptions.Reset();
             _warnedTwoMinutes = false;
+            _lastActivity = DateTimeOffset.Now;
         }
 
         _pairLimiter.Reset();
+        _screenshotLimiter.Reset();
+        _fileReadLimiter.Reset();
+        _processLimiter.Reset();
+        _infoLimiter.Reset();
+        _cursorLimiter.Reset();
         lock (_gate) _lastFailure = null;
         if (!WriteAudit("session_started",
                 ("minutes", minutes),
@@ -284,6 +304,9 @@ internal sealed class ControlBridge : IDisposable
         }
         _audit.Write(reason == "expired" ? "session_expired" : "session_stopped",
             ("reason", reason));
+        // The second cursor dies with the session, instantly.
+        try { CursorRequested?.Invoke(CursorAction.Hide, null, null); }
+        catch { }
         StateChanged?.Invoke();
     }
 
@@ -291,20 +314,36 @@ internal sealed class ControlBridge : IDisposable
     {
         _ = Task.Run(async () =>
         {
-            var delay = expiresAt - DateTimeOffset.Now;
-            if (delay > TimeSpan.Zero)
+            // Wake periodically: expiry, plus idle invalidation — a
+            // paired session with no authorized activity for
+            // IdlePolicy.MaxIdle stops itself (lock/sleep stop it
+            // from the UI side). A stale timer from before an
+            // extension (different generation) must never stop it.
+            while (true)
             {
-                try { await Task.Delay(delay); } catch { return; }
+                var delay = expiresAt - DateTimeOffset.Now;
+                if (delay > TimeSpan.FromSeconds(30))
+                    delay = TimeSpan.FromSeconds(30);
+                if (delay > TimeSpan.Zero)
+                {
+                    try { await Task.Delay(delay); } catch { return; }
+                }
+                string? stopReason = null;
+                lock (_gate)
+                {
+                    if (!_active || _generation != generation) return;
+                    var now = DateTimeOffset.Now;
+                    if (now >= _expiresAt) stopReason = "expired";
+                    else if (_pairedSource is not null &&
+                             IdlePolicy.IsIdleTooLong(_lastActivity, now))
+                        stopReason = "idle_timeout";
+                }
+                if (stopReason is not null)
+                {
+                    Stop(stopReason);
+                    return;
+                }
             }
-            // Atomic check under the same lock: a stale timer from before an
-            // extension (different generation) must never stop the session.
-            bool shouldStop;
-            lock (_gate)
-            {
-                shouldStop = _active && _generation == generation &&
-                             DateTimeOffset.Now >= _expiresAt;
-            }
-            if (shouldStop) Stop("expired");
         });
     }
 
@@ -442,11 +481,10 @@ internal sealed class ControlBridge : IDisposable
         if (contentLength > MaxWriteBodyBytes)
             return new Request(method, path, headers, Array.Empty<byte>(), Oversized: true);
 
-        if (head.ExpectContinue)
-        {
-            byte[] cont = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
-            await stream.WriteAsync(cont);
-        }
+        // Expect: 100-continue is never answered: replying before
+        // routing/authentication would let an unauthenticated caller
+        // drive the exchange. Our clients send the body directly;
+        // a client that waits for 100 simply times out on read.
 
         // Body bytes already read past the header terminator.
         var body = new List<byte>();
@@ -516,6 +554,27 @@ internal sealed class ControlBridge : IDisposable
         string path = req.Path.TrimEnd('/');
         if (path.Length == 0) path = "/";
 
+        // Browser-origin defense, before anything else (including
+        // /health and /pair): a page in the owner's browser carries
+        // Origin/Referer and a Host that is not our Tailscale
+        // address; our own clients carry neither Origin nor Referer
+        // and address the listener by its exact IP:port.
+        if (OriginHostGuard.HasBrowserOrigin(req.Headers))
+        {
+            WriteFailureAudit($"browser_origin:{remote}", "browser_origin_rejected",
+                ("source", remote.ToString()), ("path", path));
+            return (403, Error("Browser-origin requests are not accepted."));
+        }
+        string? listen;
+        lock (_gate) listen = _listenAddress?.ToString();
+        if (listen is null ||
+            !OriginHostGuard.IsHostAllowed(req.Headers, listen, Port))
+        {
+            WriteFailureAudit($"bad_host:{remote}", "bad_host_rejected",
+                ("source", remote.ToString()), ("path", path));
+            return (403, Error("Host header does not match this listener."));
+        }
+
         // Lazy expiry: never serve an expired session even if the timer lags.
         bool expired;
         lock (_gate) expired = _active && DateTimeOffset.Now >= _expiresAt;
@@ -557,12 +616,22 @@ internal sealed class ControlBridge : IDisposable
                     () => AppsCloseAsync(req, kill: false)),
                 ("POST", "/apps/kill") => await AuthorizedAsync(req, remote,
                     () => AppsCloseAsync(req, kill: true)),
+                ("POST", "/cursor/show") => Authorized(req, remote,
+                    () => Cursor(req, CursorAction.Show)),
+                ("POST", "/cursor/hide") => Authorized(req, remote,
+                    () => Cursor(req, CursorAction.Hide)),
+                ("POST", "/cursor/move") => Authorized(req, remote,
+                    () => Cursor(req, CursorAction.Move)),
+                ("POST", "/cursor/ripple") => Authorized(req, remote,
+                    () => Cursor(req, CursorAction.Ripple)),
                 _ when path is "/health" or "/pair" or "/info" or "/log"
                         or "/screen/screenshot" or "/exec/powershell" or "/exec/run"
                         or "/files/list" or "/files/read" or "/files/write"
                         or "/files/move" or "/files/delete" or "/files/trash"
                         or "/files/open" or "/apps/launch" or "/apps/processes"
                         or "/apps/close" or "/apps/kill"
+                        or "/cursor/show" or "/cursor/hide"
+                        or "/cursor/move" or "/cursor/ripple"
                     => (405, Error("Method not allowed.")),
                 _ => (404, Error("Not found."))
             };
@@ -575,22 +644,10 @@ internal sealed class ControlBridge : IDisposable
         }
     }
 
-    private (int, object) Health()
-    {
-        lock (_gate)
-        {
-            return (200, Ok(new Dictionary<string, object?>
-            {
-                ["status"] = "ok",
-                ["control"] = !_active ? "off" : _pairedSource is null ? "waiting" : "on",
-                ["paired"] = _pairedSource is not null,
-                ["expiresAt"] = _active ? _expiresAt.ToString("o") : null,
-                ["port"] = Port,
-                ["auditHealthy"] = _audit.Healthy,
-                ["lastFailure"] = _lastFailure
-            }));
-        }
-    }
+    private (int, object) Health() =>
+        // Unauthenticated, so it reveals nothing about the session:
+        // no control state, pairing, expiry, or audit health.
+        (200, Ok(new Dictionary<string, object?> { ["status"] = "ok" }));
 
     private async Task<(int, object)> PairAsync(Request req, IPAddress remote)
     {
@@ -675,6 +732,7 @@ internal sealed class ControlBridge : IDisposable
             secret = Base64Url(RandomNumberGenerator.GetBytes(32));
             _secret = secret;
             _pairedSource = remote;
+            _lastActivity = DateTimeOffset.Now;
             _exemptions.Reset();
         }
         if (!WriteAudit("pair_approved", ("source", remote.ToString())))
@@ -753,6 +811,27 @@ internal sealed class ControlBridge : IDisposable
                 ("source", remote.ToString()), ("reason", "bad_secret"));
             return (401, Error("Invalid session secret."));
         }
+        lock (_gate) _lastActivity = DateTimeOffset.Now;
+        return null;
+    }
+
+    /// <summary>Privacy gate: rate limit first, then a successful
+    /// audit write BEFORE any private data is returned. Returns an
+    /// error result, or null when the read may proceed to return.</summary>
+    private (int, object)? PrivacyGate(
+        SlidingWindowLimiter limiter, string eventName,
+        params (string Key, object? Value)[] fields)
+    {
+        if (!limiter.TryAcquire(DateTimeOffset.Now, out int retryAfter))
+        {
+            WriteFailureAudit($"rate_limited:{eventName}", "rate_limited",
+                ("action", eventName), ("retryAfterSeconds", retryAfter));
+            return (429, Error(
+                $"Too many {eventName} requests. Try again in {retryAfter} seconds."));
+        }
+        if (!WriteAudit(eventName, fields))
+            return (500, Error(
+                "The audit log could not be written; the request was refused."));
         return null;
     }
 
@@ -795,7 +874,7 @@ internal sealed class ControlBridge : IDisposable
         DateTimeOffset expiresAt;
         lock (_gate) { listen = _listenAddress; expiresAt = _expiresAt; }
 
-        _audit.Write("info");
+        if (PrivacyGate(_infoLimiter, "info") is { } infoGate) return infoGate;
         return (200, Ok(new Dictionary<string, object?>
         {
             ["computerName"] = Environment.MachineName,
@@ -811,6 +890,9 @@ internal sealed class ControlBridge : IDisposable
 
     private (int, object) Log()
     {
+        // Reading the audit log is itself audited before entries
+        // are returned, and rate-limited like other private reads.
+        if (PrivacyGate(_infoLimiter, "log_read") is { } gate) return gate;
         var entries = _audit.ReadRecent(100);
         return (200, Ok(new Dictionary<string, object?> { ["entries"] = entries }));
     }
@@ -827,12 +909,75 @@ internal sealed class ControlBridge : IDisposable
         }
         using var ms = new MemoryStream();
         bmp.Save(ms, ImageFormat.Png);
-        _audit.Write("screenshot", ("width", bounds.Width), ("height", bounds.Height));
+        if (PrivacyGate(_screenshotLimiter, "screenshot",
+                ("width", bounds.Width), ("height", bounds.Height)) is { } gate)
+            return gate;
         return (200, Ok(new Dictionary<string, object?>
         {
             ["pngBase64"] = Convert.ToBase64String(ms.ToArray()),
             ["width"] = bounds.Width,
             ["height"] = bounds.Height
+        }));
+    }
+
+
+    /// <summary>Stage-0 signal cursor: show/hide/move/ripple only.
+    /// One policy gate (CursorPolicy) for every action; coordinates
+    /// must land inside the virtual desktop. No click, no typing,
+    /// no real-mouse movement exists on this path.</summary>
+    private (int, object) Cursor(Request req, CursorAction action)
+    {
+        if (!_cursorLimiter.TryAcquire(DateTimeOffset.Now, out int retry))
+            return (429, Error(
+                $"Too many cursor requests. Try again in {retry} seconds."));
+        int? x = null, y = null;
+        if (req.Body.Length > 0)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(req.Body);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("x", out var xv) &&
+                    xv.ValueKind == JsonValueKind.Number)
+                    x = xv.GetInt32();
+                if (root.TryGetProperty("y", out var yv) &&
+                    yv.ValueKind == JsonValueKind.Number)
+                    y = yv.GetInt32();
+            }
+            catch
+            {
+                return (400, Error("Body must be JSON: {\"x\": 0, \"y\": 0}."));
+            }
+        }
+        if (CursorPolicy.NeedsPoint(action) && (x is null || y is null))
+            return (400, Error("Missing \"x\" / \"y\"."));
+        if (x is not null && y is not null)
+        {
+            var vs = System.Windows.Forms.SystemInformation.VirtualScreen;
+            var bounds = new RectI(vs.X, vs.Y, vs.Width, vs.Height);
+            if (!CursorPolicy.IsPointAllowed(x.Value, y.Value, bounds))
+                return (400, Error("Point is outside the virtual desktop."));
+        }
+        bool handled = false;
+        try { handled = CursorRequested?.Invoke(action, x, y) ?? false; }
+        catch { handled = false; }
+        if (!handled)
+            return (500, Error("Cursor overlay is unavailable."));
+        // Audit show/hide/ripple always; moves at most once a second
+        // so a smooth path cannot flood the log.
+        var now = DateTimeOffset.Now;
+        if (action != CursorAction.Move ||
+            now - _lastCursorAudit >= TimeSpan.FromSeconds(1))
+        {
+            _lastCursorAudit = now;
+            if (!WriteAudit("cursor_" + action.ToString().ToLowerInvariant(),
+                    ("x", x), ("y", y)))
+                return (500, Error("Audit log unavailable."));
+        }
+        return (200, Ok(new Dictionary<string, object?>
+        {
+            ["action"] = action.ToString().ToLowerInvariant(),
+            ["x"] = x, ["y"] = y
         }));
     }
 
@@ -870,15 +1015,28 @@ internal sealed class ControlBridge : IDisposable
             SHA256.HashData(Encoding.UTF8.GetBytes(script)))[..12].ToLowerInvariant();
         var stopwatch = Stopwatch.StartNew();
 
-        // Run from a per-user temp file so the script is exact at any size.
-        string tempFile = Path.Combine(Path.GetTempPath(),
-            $"mem-{Guid.NewGuid():N}.ps1");
+        // Absolute, trusted PowerShell path — never resolved through
+        // PATH or the current directory, where a planted
+        // powershell.exe could win the search order.
+        string powerShell = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.System),
+            "WindowsPowerShell", "v1.0", "powershell.exe");
+        if (!File.Exists(powerShell))
+            return (500, Error("Windows PowerShell was not found in System32."));
+
+        // Run from a script file inside Mem's own data folder (user
+        // profile ACLs, not shared temp). The file is written and
+        // closed BEFORE PowerShell starts: holding it open with
+        // DeleteOnClose broke execution live on 24 Dec 2026 because
+        // PowerShell's reader does not share delete access.
+        string scriptDir = Path.Combine(AppSettings.DataDir, "scripts");
+        string? tempFile = null;
         try
         {
-            await File.WriteAllTextAsync(tempFile, script, new UTF8Encoding(true));
+            tempFile = TempScriptFile.Write(scriptDir, script);
             var psi = new ProcessStartInfo
             {
-                FileName = "powershell.exe",
+                FileName = powerShell,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -912,7 +1070,7 @@ internal sealed class ControlBridge : IDisposable
         }
         finally
         {
-            try { File.Delete(tempFile); } catch { }
+            TempScriptFile.DeleteQuietly(tempFile);
         }
     }
 
@@ -1136,12 +1294,16 @@ internal sealed class ControlBridge : IDisposable
 
     // ---------- files & apps ----------
     //
-    // Confirmation classification:
-    // - list/read/processes: within the session permission, no prompt.
-    // - open/launch/write-new-file: SessionAction exemption, separate
-    //   from execution and never unlocking it.
-    // - delete/trash/move/overwrite/close/kill: separate local confirmation
-    //   every time, showing the exact path or process name + pid.
+    // Confirmation classification (RiskClassifier):
+    // - list/read/processes/info/log/screenshot: within the session
+    //   permission, no prompt, but rate-limited and audited before
+    //   any data is returned.
+    // - plain open/launch/write-new-file: SessionAction exemption,
+    //   separate from execution and never unlocking it.
+    // - interpreter launch or any launch with arguments: Execution.
+    // - delete/trash/move/overwrite/close/kill, sensitive writes,
+    //   active-content opens, link-crossing mutations: separate
+    //   local confirmation every time, exact path (+ real target).
     // Audit entries carry paths and sizes only, never file contents.
 
     private static bool TryParseBody(Request req, int maxBody, out JsonDocument? doc,
@@ -1179,6 +1341,56 @@ internal sealed class ControlBridge : IDisposable
     private static bool IsDriveRoot(string path) =>
         PathValidation.IsDriveRoot(path);
 
+    /// <summary>
+    /// Resolves symlink/junction (reparse point) components of an
+    /// already lexically-validated path. Returns the final path the
+    /// operation would really touch and whether any reparse point
+    /// was crossed. A target that resolves to UNC/device/invalid is
+    /// refused (null). Non-existent trailing components (a new file)
+    /// resolve through their existing parent chain.
+    /// </summary>
+    private static string? ResolveReparse(string path, out bool crossed)
+    {
+        crossed = false;
+        string root = path[..3]; // "C:\"
+        string current = root;
+        string[] segments = path[3..].Split('\\',
+            StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < segments.Length; i++)
+        {
+            current = Path.Combine(current, segments[i]);
+            FileSystemInfo? info = Directory.Exists(current)
+                ? new DirectoryInfo(current)
+                : File.Exists(current) ? new FileInfo(current) : null;
+            if (info is null)
+            {
+                // Rest does not exist yet: append lexically.
+                for (int j = i + 1; j < segments.Length; j++)
+                    current = Path.Combine(current, segments[j]);
+                break;
+            }
+            if ((info.Attributes & FileAttributes.ReparsePoint) == 0)
+                continue;
+            crossed = true;
+            FileSystemInfo? target;
+            try { target = info.ResolveLinkTarget(returnFinalTarget: true); }
+            catch { return null; }
+            if (target is null) continue; // e.g. cloud placeholder: keep lexical
+            string? resolved = PathValidation.TryValidate(
+                target.FullName, out _);
+            if (resolved is null) return null; // resolves off-machine: refuse
+            current = resolved;
+        }
+        return current;
+    }
+
+    /// <summary>Detail suffix naming the real target when a reparse
+    /// point was crossed, so confirmation is never about a disguise.</summary>
+    private static string ReparseNote(string path, string resolved, bool crossed) =>
+        crossed && !string.Equals(path, resolved, StringComparison.OrdinalIgnoreCase)
+            ? $"\nReal target (via link/junction): {resolved}"
+            : crossed ? "\n(This path crosses a link/junction.)" : "";
+
     private static string? GetString(JsonElement root, string name) =>
         root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
             ? v.GetString()
@@ -1194,6 +1406,8 @@ internal sealed class ControlBridge : IDisposable
         {
             string? path = ValidatePath(GetString(doc!.RootElement, "path"), out error);
             if (path is null) return error;
+            if (ResolveReparse(path, out _) is null)
+                return (400, Error("Path resolves through a link to a network or invalid location."));
             if (!Directory.Exists(path))
                 return (404, Error("Directory not found."));
 
@@ -1229,7 +1443,9 @@ internal sealed class ControlBridge : IDisposable
                 return (400, Error($"Could not list directory: {ex.Message}"));
             }
 
-            _audit.Write("files_list", ("path", path), ("count", total));
+            if (PrivacyGate(_fileReadLimiter, "files_list",
+                    ("path", path), ("count", total)) is { } gate)
+                return gate;
             return (200, Ok(new Dictionary<string, object?>
             {
                 ["path"] = path,
@@ -1247,6 +1463,8 @@ internal sealed class ControlBridge : IDisposable
         {
             string? path = ValidatePath(GetString(doc!.RootElement, "path"), out error);
             if (path is null) return error;
+            if (ResolveReparse(path, out _) is null)
+                return (400, Error("Path resolves through a link to a network or invalid location."));
             if (!File.Exists(path))
                 return (404, Error("File not found."));
 
@@ -1273,8 +1491,10 @@ internal sealed class ControlBridge : IDisposable
                 return (400, Error($"Could not read file: {ex.Message}"));
             }
 
-            _audit.Write("files_read", ("path", path), ("sizeBytes", size),
-                ("returnedBytes", bytes.Length));
+            if (PrivacyGate(_fileReadLimiter, "files_read",
+                    ("path", path), ("sizeBytes", size),
+                    ("returnedBytes", bytes.Length)) is { } gate)
+                return gate;
             return (200, Ok(new Dictionary<string, object?>
             {
                 ["path"] = path,
@@ -1322,14 +1542,30 @@ internal sealed class ControlBridge : IDisposable
             if (exists && !overwrite)
                 return (409, Error("File already exists. Send \"overwrite\": true to replace it."));
 
-            // New file: session-exemptible. Overwrite: always confirm.
+            string? resolved = ResolveReparse(path, out bool crossed);
+            if (resolved is null)
+                return (400, Error("Path resolves through a link to a network or invalid location."));
+
+            // Classification: plain new file = session action;
+            // overwrite, executable/script/shortcut type, sensitive
+            // destination (Startup, Mem data, WebView2, system), or
+            // a crossed link/junction = always confirm, every time.
+            var kind = crossed
+                ? ConfirmKind.Always
+                : RiskClassifier.ClassifyWrite(resolved, exists);
+            string contentHash = Convert.ToHexString(
+                SHA256.HashData(content))[..12].ToLowerInvariant();
+            string ext = PathValidation.EffectiveExtension(path);
             var denied = await ConfirmAsync(
                 exists ? "Allow overwriting file?" : "Allow writing file?",
                 exists
                     ? "The paired assistant wants to OVERWRITE this existing file:"
                     : "The paired assistant wants to write a new file:",
-                $"{path}\n({content.Length:N0} bytes)",
-                kind: exists ? ConfirmKind.Always : ConfirmKind.SessionAction);
+                $"{path}\n({content.Length:N0} bytes" +
+                (ext.Length > 0 ? $", type {ext}" : ", no extension") +
+                $", SHA-256 {contentHash}…)" +
+                ReparseNote(path, resolved, crossed),
+                kind: kind);
             if (denied is not null)
             {
                 _audit.Write("files_write_denied", ("path", path), ("overwrite", exists));
@@ -1396,11 +1632,17 @@ internal sealed class ControlBridge : IDisposable
             if (parent is null || !Directory.Exists(parent))
                 return (400, Error("Destination directory does not exist."));
 
+            string? fromResolved = ResolveReparse(from, out bool fromCrossed);
+            string? toResolved = ResolveReparse(to, out bool toCrossed);
+            if (fromResolved is null || toResolved is null)
+                return (400, Error("Path resolves through a link to a network or invalid location."));
             var denied = await ConfirmAsync(
                 "Allow moving?",
                 "The paired assistant wants to move this path:",
                 $"From: {from}\nTo:   {to}" +
-                (destExists ? "\n(The destination exists and will be replaced.)" : ""),
+                (destExists ? "\n(The destination exists and will be replaced.)" : "") +
+                ReparseNote(from, fromResolved, fromCrossed) +
+                ReparseNote(to, toResolved, toCrossed),
                 kind: ConfirmKind.Always);
             if (denied is not null)
             {
@@ -1448,12 +1690,15 @@ internal sealed class ControlBridge : IDisposable
             if (isDir && !recursive)
                 return (400, Error("Path is a directory. Send \"recursive\": true to delete it with its contents."));
 
+            string? resolved = ResolveReparse(path, out bool crossed);
+            if (resolved is null)
+                return (400, Error("Path resolves through a link to a network or invalid location."));
             var denied = await ConfirmAsync(
                 "Allow deleting?",
                 isDir
                     ? "The paired assistant wants to PERMANENTLY delete this directory and everything in it:"
                     : "The paired assistant wants to PERMANENTLY delete this file:",
-                path,
+                path + ReparseNote(path, resolved, crossed),
                 kind: ConfirmKind.Always);
             if (denied is not null)
             {
@@ -1507,10 +1752,13 @@ internal sealed class ControlBridge : IDisposable
             if (!File.Exists(path) && !Directory.Exists(path))
                 return (404, Error("Path not found."));
 
+            string? resolved = ResolveReparse(path, out bool crossed);
+            if (resolved is null)
+                return (400, Error("Path resolves through a link to a network or invalid location."));
             var denied = await ConfirmAsync(
                 "Allow moving to Recycle Bin?",
                 "The paired assistant wants to move this path to the Recycle Bin:",
-                path,
+                path + ReparseNote(path, resolved, crossed),
                 kind: ConfirmKind.Always);
             if (denied is not null)
             {
@@ -1547,11 +1795,16 @@ internal sealed class ControlBridge : IDisposable
             if (path is null) return error;
             if (!File.Exists(path) && !Directory.Exists(path))
                 return (404, Error("Path not found."));
-            if (PathValidation.HasExecutableExtension(path))
+            string? resolved = ResolveReparse(path, out bool crossed);
+            if (resolved is null)
+                return (400, Error("Path resolves through a link to a network or invalid location."));
+            if (PathValidation.HasExecutableExtension(path) ||
+                PathValidation.HasExecutableExtension(resolved))
             {
                 // Opening an executable/script/shortcut with the shell
                 // handler would run code, bypassing /exec confirmation
-                // rules. Refuse outright, like direct launch does.
+                // rules — including disguised as a link to one.
+                // Refuse outright, like direct launch does.
                 WriteFailureAudit($"files_open_rejected:{path}",
                     "files_open_rejected", ("path", path),
                     ("reason", "executable_extension"));
@@ -1563,8 +1816,10 @@ internal sealed class ControlBridge : IDisposable
             var denied = await ConfirmAsync(
                 "Allow opening?",
                 "The paired assistant wants to open this path with its default app:",
-                path,
-                kind: ConfirmKind.SessionAction);
+                path + ReparseNote(path, resolved, crossed),
+                kind: crossed
+                    ? ConfirmKind.Always
+                    : RiskClassifier.ClassifyOpen(resolved));
             if (denied is not null)
             {
                 _audit.Write("files_open_denied", ("path", path));
@@ -1600,9 +1855,31 @@ internal sealed class ControlBridge : IDisposable
                               GetString(root, "command");
             if (string.IsNullOrWhiteSpace(program))
                 return (400, Error("Missing \"program\"."));
-            string ext = Path.GetExtension(program).ToLowerInvariant();
-            if (ext is ".bat" or ".cmd" or ".ps1")
-                return (400, Error("Batch and script files are not launched directly; use /exec/powershell."));
+            program = program.Trim();
+            // Trailing dots/spaces are stripped by Windows, so
+            // "powershell.exe." would dodge name checks: refuse.
+            if (program.EndsWith('.') || program.EndsWith(' '))
+                return (400, Error("Program name must not end with a dot or space."));
+            string ext = PathValidation.EffectiveExtension(program);
+            if (ext.Length > 0 && ext is not (".exe" or ".com"))
+                return (400, Error(
+                    "Only .exe/.com programs are launched directly; " +
+                    "scripts and handlers go through the execution endpoints."));
+            // A program given as a path must be a validated absolute
+            // local path, and its real (link-resolved) name is what
+            // gets classified — a link named "notes.exe" pointing at
+            // PowerShell is still PowerShell.
+            string classifyAs = program;
+            if (program.Contains('\\') || program.Contains('/'))
+            {
+                string? valid = ValidatePath(program, out error);
+                if (valid is null) return error;
+                string? resolved = ResolveReparse(valid, out _);
+                if (resolved is null)
+                    return (400, Error("Program resolves through a link to a network or invalid location."));
+                program = valid;
+                classifyAs = resolved;
+            }
 
             var args = new List<string>();
             if (root.TryGetProperty("args", out var a) && a.ValueKind == JsonValueKind.Array)
@@ -1613,15 +1890,26 @@ internal sealed class ControlBridge : IDisposable
                     args.Add(item.GetString() ?? "");
                 }
             string? argumentsText = GetString(root, "arguments");
+            bool hasArguments = args.Count > 0 ||
+                !string.IsNullOrWhiteSpace(argumentsText);
 
+            // Interpreter or any arguments = execution, with the
+            // execution exemption rules; only a plain program with
+            // no arguments is a session action.
+            var kind = RiskClassifier.ClassifyLaunch(classifyAs, hasArguments);
             string display = argumentsText is not null
                 ? $"{program} {argumentsText}"
                 : string.Join(" ", new[] { program }.Concat(args.Select(QuoteForDisplay)));
             var denied = await ConfirmAsync(
-                "Allow launching program?",
-                "The paired assistant wants to launch this program:",
+                kind == ConfirmKind.Execution
+                    ? "Allow running program?"
+                    : "Allow launching program?",
+                kind == ConfirmKind.Execution
+                    ? "The paired assistant wants to RUN this program " +
+                      "(interpreter or arguments — treated as command execution):"
+                    : "The paired assistant wants to launch this program:",
                 display,
-                kind: ConfirmKind.SessionAction);
+                kind: kind);
             if (denied is not null)
             {
                 _audit.Write("apps_launch_denied",
@@ -1689,7 +1977,9 @@ internal sealed class ControlBridge : IDisposable
         }
         list.Sort((x, y) =>
             ((long)y["workingSetBytes"]!).CompareTo((long)x["workingSetBytes"]!));
-        _audit.Write("apps_processes", ("count", list.Count));
+        if (PrivacyGate(_processLimiter, "apps_processes",
+                ("count", list.Count)) is { } gate)
+            return gate;
         return (200, Ok(new Dictionary<string, object?>
         {
             ["processes"] = list.Take(300).ToList(),

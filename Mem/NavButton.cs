@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 
@@ -20,12 +21,15 @@ internal sealed class NavButton : Button
     private static Color TextDim => Theme.TextDim;
 
     public string Section { get; }
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public bool IsActive { get; set; }
 
     /// <summary>Status dot color (Control entry); null hides the dot.</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color? StatusDot { get; set; }
 
     /// <summary>Countdown text shown under the caption while a session runs.</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public string? Countdown { get; set; }
 
     /// <summary>Optional icon/caption color (e.g. red Stop, green Extend)
@@ -33,8 +37,11 @@ internal sealed class NavButton : Button
     /// <summary>False = pure icon with the name only in the tooltip
     /// (the former top-bar actions); the session countdown under the
     /// Control icon is state, not a caption, and always shows.</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public bool ShowCaption { get; set; } = true;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color? IconColorOverride { get; set; }
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color? CaptionColorOverride { get; set; }
 
     public NavButton(string section)
@@ -69,7 +76,7 @@ internal sealed class NavButton : Button
             g.FillRectangle(bar, 0, 8 * dpi, 3 * dpi, Height - 16 * dpi);
         }
 
-        Color iconColor = IconColorOverride ??
+        Color iconColor = !Enabled ? TextDim : IconColorOverride ??
             (Theme.HighContrast && (IsActive || hover)
                 ? Theme.TextOnHover
                 : IsActive ? Accent : TextMain);
@@ -223,6 +230,28 @@ internal sealed class NavButton : Button
                 float sq = w * 0.30f;
                 using var white = new SolidBrush(Theme.HighContrast ? RailBg : Color.White);
                 g.FillRectangle(white, cx - sq / 2, cy - sq / 2, sq, sq);
+                break;
+            }
+            case "Back":
+            {
+                float cy = y + h / 2f;
+                g.DrawLines(pen, new[]
+                {
+                    new PointF(x + w * 0.72f, y + h * 0.18f),
+                    new PointF(x + w * 0.28f, cy),
+                    new PointF(x + w * 0.72f, y + h * 0.82f)
+                });
+                break;
+            }
+            case "Forward":
+            {
+                float cy = y + h / 2f;
+                g.DrawLines(pen, new[]
+                {
+                    new PointF(x + w * 0.28f, y + h * 0.18f),
+                    new PointF(x + w * 0.72f, cy),
+                    new PointF(x + w * 0.28f, y + h * 0.82f)
+                });
                 break;
             }
             case "Reload":

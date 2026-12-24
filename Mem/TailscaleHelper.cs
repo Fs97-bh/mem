@@ -28,22 +28,9 @@ internal static class TailscaleHelper
         foreach (string candidate in candidates)
             if (File.Exists(candidate)) return candidate;
 
-        string? pathVar = Environment.GetEnvironmentVariable("PATH");
-        if (pathVar is not null)
-        {
-            foreach (string dir in pathVar.Split(';', StringSplitOptions.RemoveEmptyEntries))
-            {
-                try
-                {
-                    string candidate = Path.Combine(dir.Trim(), "tailscale.exe");
-                    if (File.Exists(candidate)) return candidate;
-                }
-                catch
-                {
-                    // Ignore malformed PATH entries.
-                }
-            }
-        }
+        // No PATH fallback: a tailscale.exe planted in a PATH folder
+        // must never be executed as if it were the official CLI.
+        // Only the standard Program Files install locations count.
         return null;
     }
 

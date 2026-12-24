@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 
@@ -38,7 +39,8 @@ internal sealed class ConfirmDialog : Form
     }
 
     public ConfirmDialog(string title, string message, string detail, int timeoutSeconds,
-        double interfaceFontSize = 10.0)
+        double interfaceFontSize = 10.0, int queuePosition = 1,
+        Action? onStopControl = null)
     {
         float scale = (float)(Math.Clamp(interfaceFontSize, 8.5, 14.0) / 10.0);
         double sizeScale = Math.Min(scale, 1.25);
@@ -124,8 +126,8 @@ internal sealed class ConfirmDialog : Form
             Text = detail,
             ReadOnly = true,
             Multiline = true,
-            ScrollBars = ScrollBars.Both,
-            WordWrap = false,
+            ScrollBars = ScrollBars.Vertical,
+            WordWrap = true,
             Font = F("Consolas", 10f * scale),
             BackColor = CardBg,
             ForeColor = TextMain,
@@ -227,11 +229,69 @@ internal sealed class ConfirmDialog : Form
         // Docked root: header/countdown/buttons size to content, the
         // detail card takes the rest and scrolls. Long text can only
         // shrink the card, never push the buttons out.
+        // Utility row: copy the exact detail, queue position when
+        // several requests wait, and stop control without deciding.
+        var copyButton = new DarkButton
+        {
+            Text = "Copy detail",
+            AutoSize = true,
+            MinimumSize = new Size((int)(120 * scale), (int)(36 * scale)),
+            Margin = new Padding(0, 0, 12, 0),
+            TabIndex = 2
+        };
+        copyButton.Click += (_, _) =>
+        {
+            try { Clipboard.SetText(detail); copyButton.Text = "Copied"; }
+            catch { /* clipboard busy */ }
+        };
+        var queueLabel = new Label
+        {
+            Text = queuePosition > 1
+                ? $"Request {queuePosition} in queue"
+                : "",
+            Font = F("Segoe UI", 9.5f * scale),
+            ForeColor = TextDim,
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, (int)(8 * scale), 12, 0)
+        };
+        var stopButton = new DarkButton
+        {
+            Text = "Stop control",
+            AutoSize = true,
+            MinimumSize = new Size((int)(130 * scale), (int)(36 * scale)),
+            Margin = new Padding(0),
+            TabIndex = 3,
+            Visible = onStopControl is not null
+        };
+        stopButton.Click += (_, _) =>
+        {
+            onStopControl?.Invoke();
+            Decide(false);
+        };
+        var utilityRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 3,
+            RowCount = 1,
+            Margin = new Padding(0, 0, 0, 14),
+            Padding = new Padding(0)
+        };
+        utilityRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        utilityRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        utilityRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        utilityRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        utilityRow.Controls.Add(copyButton, 0, 0);
+        utilityRow.Controls.Add(queueLabel, 1, 0);
+        utilityRow.Controls.Add(stopButton, 2, 0);
+
         var root = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 4,
+            RowCount = 5,
             Padding = new Padding(28, 24, 28, 24),
             Margin = new Padding(0)
         };
@@ -240,10 +300,12 @@ internal sealed class ConfirmDialog : Form
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.Controls.Add(header, 0, 0);
         root.Controls.Add(card, 0, 1);
         root.Controls.Add(countdownRow, 0, 2);
-        root.Controls.Add(buttons, 0, 3);
+        root.Controls.Add(utilityRow, 0, 3);
+        root.Controls.Add(buttons, 0, 4);
         Controls.Add(root);
         CancelButton = deny;
         ActiveControl = deny;
@@ -369,7 +431,9 @@ internal sealed class ShieldPanel : Panel
 /// <summary>Rounded card surface for the detail box.</summary>
 internal sealed class RoundedPanel : Panel
 {
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color BorderColor { get; set; } = Color.FromArgb(74, 74, 74);
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public float Radius { get; set; } = 10f;
 
     public RoundedPanel()
@@ -406,6 +470,8 @@ internal sealed class RoundedPanel : Panel
 internal sealed class CountdownBar : Panel
 {
     private double _fraction = 1;
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
 
     public double Fraction
     {
@@ -451,7 +517,9 @@ internal sealed class CountdownBar : Panel
 /// Deny/Allow pair, with hover/pressed/focus states.</summary>
 internal sealed class FluentButton : Button
 {
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color TopColor { get; set; } = Color.Gray;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color BottomColor { get; set; } = Color.DarkGray;
     private bool _hover;
     private bool _pressed;

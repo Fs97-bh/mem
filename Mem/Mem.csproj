@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <Nullable>enable</Nullable>
@@ -11,9 +11,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Mem</AssemblyName>
     <RootNamespace>Mem</RootNamespace>
-    <Version>4.0.9</Version>
-    <!-- app.ico is a binary asset not included in the source snapshot;
-         the runtime icon is drawn by IconFactory. -->
+    <Version>4.0.14</Version>
     <ApplicationIcon Condition="Exists('app.ico')">app.ico</ApplicationIcon>
     <!-- Single-file self-contained publish; native libraries MUST be embedded
          so WebView2Loader.dll is present at runtime. -->
@@ -24,7 +22,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
   </ItemGroup>
 
   <!-- WinForms app: drop the WPF reference the WebView2 package adds (MSB3277). -->

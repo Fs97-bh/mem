@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Threading;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 using Microsoft.Win32;
@@ -28,12 +29,13 @@ internal sealed class MainForm : Form
     private static Color DotGray => Theme.DotGray;
     private static Color DotYellow => Theme.DotYellow;
     private static Color DotGreen => Theme.DotGreen;
-    public const string AppVersion = "4.0.9";
+    public const string AppVersion = "4.0.11";
 
     private const int HotkeyId = 1;
     private const int WmHotkey = 0x0312;
     private const uint ModControl = 0x0002;
     private const uint ModShift = 0x0004;
+    private const uint ModNoRepeat = 0x4000;
 
     [DllImport("user32.dll")]
     private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
@@ -44,6 +46,7 @@ internal sealed class MainForm : Form
     private readonly AppSettings _settings = AppSettings.Load();
     private readonly AuditLog _audit = new();
     private readonly ControlBridge _bridge;
+    private CursorOverlay? _cursorOverlay;
 
     private readonly Panel _sideBar = new();
     private readonly Panel _content = new();
@@ -61,6 +64,8 @@ internal sealed class MainForm : Form
     private readonly NavButton _hideBarsButton = new("Hide") { ShowCaption = false };
     private readonly NavButton _adminButton = new("Admin") { ShowCaption = false };
     private readonly NavButton _homeButton = new("Home") { ShowCaption = false };
+    private readonly NavButton _backButton = new("Back") { ShowCaption = false };
+    private readonly NavButton _forwardButton = new("Forward") { ShowCaption = false };
     private readonly Panel _chatHost = new();
     private readonly Panel _loadingStrip = new();
     private readonly Label _loadingLabel = new();
@@ -70,6 +75,20 @@ internal sealed class MainForm : Form
     private readonly Label _downloadFolderLabel = new();
     private readonly CheckBox _exportIncludeLog = new();
     private string? _downloadBalloonFolder;
+    private enum BalloonKind { None, Warning, Download, Audit, Session, Info }
+    private BalloonKind _balloonKind = BalloonKind.None;
+    private CoreWebView2Environment? _webEnv;
+    private string? _runtimeVersion;
+    private bool _rendererReloadAttempted;
+    private DateTime? _hiddenSince;
+    private bool _lowMemoryMode;
+    private bool _isActive;
+    private int _confirmPending;
+    private string? _lastLayoutKey;
+    private string? _lastControlUiKey;
+    private ControlState? _prevControlState;
+    private readonly System.Windows.Forms.Timer _urlSaveTimer = new() { Interval = 2000 };
+    private string? _pendingLastUrl;
     private readonly NavButton _extendButton = new("Extend") { ShowCaption = false };
     private readonly NavButton _stopButton = new("Stop") { ShowCaption = false };
     private readonly Label _controlStatus = new();
@@ -143,7 +162,8 @@ internal sealed class MainForm : Form
             ReduceConfirmations = () => _settings.ReduceConfirmations,
             IsAdministrator = () => IsAdministrator,
             PairApprovalRequested = RequestPairApprovalAsync,
-            ConfirmRequested = RequestConfirmationAsync
+            ConfirmRequested = RequestConfirmationAsync,
+            CursorRequested = HandleCursorRequest
         };
         _bridge.StateChanged += () =>
         {
@@ -157,7 +177,7 @@ internal sealed class MainForm : Form
             {
                 RefreshControlUi();
                 if (!_audit.Healthy)
-                    _tray.ShowBalloonTip(8000, "Mem",
+                    ShowBalloon(BalloonKind.Audit, 8000,
                         "The audit log could not be written. Dangerous " +
                         "control actions are refused until it recovers.",
                         ToolTipIcon.Warning);
@@ -193,15 +213,35 @@ internal sealed class MainForm : Form
 
         _uiTimer.Tick += (_, _) => OnUiTick();
         _uiTimer.Start();
+        _urlSaveTimer.Tick += (_, _) =>
+        {
+            _urlSaveTimer.Stop();
+            if (_pendingLastUrl is { } url && _settings.LastUrl != url)
+            {
+                _settings.LastUrl = url;
+                _settings.Save();
+            }
+            _pendingLastUrl = null;
+        };
+        // Self-heal start-with-Windows: rewrite the Run value with the
+        // current exe path every start, so moving Mem's folder during a
+        // manual update cannot silently break autostart.
+        if (_settings.StartWithWindows) ApplyStartWithWindows();
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        // A control session never survives lock or sleep: the secret
+        // is invalidated the moment the owner walks away.
+        SystemEvents.SessionSwitch += OnSessionSwitch;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
         Load += async (_, _) => await InitWebViewAsync();
         Shown += (_, _) =>
         {
             DarkTitleBar.Apply(Handle);
+            EnsureOnScreen();
             if (_startMinimized) Hide();
         };
-        Activated += (_, _) => DarkTitleBar.Apply(Handle);
-        Deactivate += (_, _) => DarkTitleBar.Apply(Handle);
+        Activated += (_, _) => { _isActive = true; DarkTitleBar.Apply(Handle); };
+        Deactivate += (_, _) => { _isActive = false; DarkTitleBar.Apply(Handle); };
         Resize += (_, _) => ApplyResponsiveLayout();
         DpiChanged += (_, _) => ApplyResponsiveLayout();
         FormClosing += OnFormClosing;
@@ -225,8 +265,53 @@ internal sealed class MainForm : Form
         Show();
         if (WindowState == FormWindowState.Minimized)
             WindowState = FormWindowState.Normal;
+        EnsureOnScreen();
         Activate();
         BringToFront();
+    }
+
+    /// <summary>Stage-0 signal cursor, marshalled to the UI thread.
+    /// The overlay only points; hiding is immediate on session stop.</summary>
+    private bool HandleCursorRequest(CursorAction action, int? x, int? y)
+    {
+        if (IsDisposed) return false;
+        if (!IsHandleCreated) return action == CursorAction.Hide;
+        bool ok = true;
+        void Apply()
+        {
+            _cursorOverlay ??= new CursorOverlay();
+            Point? tip = x is not null && y is not null
+                ? new Point(x.Value, y.Value) : null;
+            switch (action)
+            {
+                case CursorAction.Show: _cursorOverlay.ShowAt(tip); break;
+                case CursorAction.Hide: _cursorOverlay.HideCursor(); break;
+                case CursorAction.Move:
+                    if (tip is { } moveTip) _cursorOverlay.MoveTo(moveTip);
+                    break;
+                case CursorAction.Ripple: _cursorOverlay.Ripple(tip); break;
+            }
+        }
+        try
+        {
+            if (InvokeRequired) Invoke(Apply); else Apply();
+        }
+        catch { ok = false; }
+        return ok;
+    }
+
+    private void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason is SessionSwitchReason.SessionLock or
+            SessionSwitchReason.ConsoleDisconnect or
+            SessionSwitchReason.RemoteDisconnect)
+            _bridge.Stop("session_locked");
+    }
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Suspend)
+            _bridge.Stop("system_sleep");
     }
 
     private void OnUserPreferenceChanged(object? sender,
@@ -381,6 +466,12 @@ internal sealed class MainForm : Form
 
     private void ApplyResponsiveLayout()
     {
+        string layoutKey = $"{ClientSize.Width}x{ClientSize.Height}|{DeviceDpi}|" +
+            $"{_settings.InterfaceFontSize}|{_settings.BarsHidden}|" +
+            $"{_extendButton.Visible}|{_adminButton.Visible}|" +
+            $"{_navButtons.GetValueOrDefault("Control")?.Countdown is not null}";
+        if (layoutKey == _lastLayoutKey) return;
+        _lastLayoutKey = layoutKey;
         double width = ClientSize.Width * 96.0 / DeviceDpi;
         int tier = width >= 980 ? 0 : width >= 760 ? 1 : 2;
         double fontScale = _settings.InterfaceFontSize / 10.0;
@@ -415,7 +506,7 @@ internal sealed class MainForm : Form
                 int total = top + brandHeight + gap + statusHeight + gap +
                     controlHeight + gap + rowHeight + gap + rowHeight +
                     (sessionRow ? gap + actionHeight : 0) +
-                    gap + actionHeight + margin;
+                    gap + actionHeight + gap + actionHeight + margin;
                 int inner = _sideBar.Width - margin * 2 -
                     (total > _sideBar.ClientSize.Height
                         ? SystemInformation.VerticalScrollBarWidth : 0);
@@ -448,6 +539,11 @@ internal sealed class MainForm : Form
                     y += actionHeight;
                 }
                 y += gap;
+                // Back | Forward (history), then the action row below.
+                _backButton.SetBounds(margin, y, half, actionHeight);
+                _forwardButton.SetBounds(margin + half + gap, y,
+                    inner - gap - half, actionHeight);
+                y += actionHeight + gap;
                 // Reload | Hide | Home (| Admin when not admin).
                 var rowActions = new List<NavButton>
                     { _reloadButton, _hideBarsButton, _homeButton };
@@ -480,8 +576,8 @@ internal sealed class MainForm : Form
                 int total = top + brandHeight + gap + statusHeight + gap +
                     railControlHeight + gap + railHeight * 3 + gap * 3 +
                     (sessionRow ? (actionHeight + gap) * 2 : 0) +
-                    actionHeight * (_adminButton.Visible ? 4 : 3) +
-                    gap * (_adminButton.Visible ? 3 : 2) + margin;
+                    actionHeight * (_adminButton.Visible ? 6 : 5) +
+                    gap * (_adminButton.Visible ? 5 : 4) + margin;
                 int inner = _sideBar.Width - margin * 2 -
                     (total > _sideBar.ClientSize.Height
                         ? SystemInformation.VerticalScrollBarWidth : 0);
@@ -503,6 +599,8 @@ internal sealed class MainForm : Form
                 }
                 var actions = new List<NavButton>();
                 if (sessionRow) { actions.Add(_extendButton); actions.Add(_stopButton); }
+                actions.Add(_backButton);
+                actions.Add(_forwardButton);
                 actions.Add(_reloadButton);
                 actions.Add(_hideBarsButton);
                 actions.Add(_homeButton);
@@ -603,30 +701,38 @@ internal sealed class MainForm : Form
         _stopButton.IconColorOverride = Theme.Danger;
         _stopButton.CaptionColorOverride = Theme.Danger;
         _reloadButton.Click += (_, _) => { if (_webReady) _web.Reload(); };
+        _backButton.Click += (_, _) => GoBack();
+        _forwardButton.Click += (_, _) => GoForward();
+        _backButton.Enabled = false;
+        _forwardButton.Enabled = false;
         _homeButton.Click += (_, _) => GoHome();
         _hideBarsButton.Click += (_, _) => ToggleBars();
         _adminButton.Click += (_, _) => RestartAsAdministrator();
         _adminButton.Visible = !IsAdministrator;
         _stopButton.Click += (_, _) => _bridge.Stop("stopped_locally");
-        _extendButton.Click += (_, _) => _bridge.Extend();
+        _extendButton.Click += (_, _) => ExtendWithFeedback();
         _extendButton.Visible = false;
         _stopButton.Visible = false;
         _navToolTip.SetToolTip(_extendButton, "Extend +15 minutes");
         _navToolTip.SetToolTip(_stopButton, "Stop control now");
         _navToolTip.SetToolTip(_reloadButton, "Reload page");
+        _navToolTip.SetToolTip(_backButton, "Back (Alt+Left)");
+        _navToolTip.SetToolTip(_forwardButton, "Forward (Alt+Right)");
         _navToolTip.SetToolTip(_hideBarsButton, "Hide sidebar (F11)");
         _navToolTip.SetToolTip(_homeButton, "Home (Ctrl+Home)");
         _navToolTip.SetToolTip(_adminButton, "Restart as admin");
         _extendButton.AccessibleName = "Extend +15 minutes";
         _stopButton.AccessibleName = "Stop control now";
         _reloadButton.AccessibleName = "Reload page";
+        _backButton.AccessibleName = "Back (Alt+Left)";
+        _forwardButton.AccessibleName = "Forward (Alt+Right)";
         _hideBarsButton.AccessibleName = "Hide sidebar (F11)";
         _homeButton.AccessibleName = "Home (Ctrl+Home)";
         _adminButton.AccessibleName = "Restart as admin";
         _sideBar.Controls.AddRange(new Control[]
         {
-            _extendButton, _stopButton, _reloadButton,
-            _hideBarsButton, _homeButton, _adminButton
+            _extendButton, _stopButton, _backButton, _forwardButton,
+            _reloadButton, _hideBarsButton, _homeButton, _adminButton
         });
     }
 
@@ -839,7 +945,7 @@ internal sealed class MainForm : Form
 
         StyleBarButton(_controlExtendButton, "Extend +15", 140);
         _controlExtendButton.Margin = new Padding(0, 0, 12, 0);
-        _controlExtendButton.Click += (_, _) => _bridge.Extend();
+        _controlExtendButton.Click += (_, _) => ExtendWithFeedback();
 
         StyleBarButton(_controlStopButton, "Stop now", 140);
         _controlStopButton.Click += (_, _) => _bridge.Stop("stopped_locally");
@@ -934,7 +1040,7 @@ internal sealed class MainForm : Form
         _logBox.Anchor = AnchorStyles.Top | AnchorStyles.Bottom |
                          AnchorStyles.Left | AnchorStyles.Right;
 
-        var refresh = MakeBarButton("Refresh", 110, RefreshLog);
+        var refresh = MakeBarButton("Refresh", 110, () => RefreshLog(force: true));
         refresh.Location = new Point(36, 536);
         refresh.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
 
@@ -957,7 +1063,7 @@ internal sealed class MainForm : Form
         _logFilter.ForeColor = TextMain;
         _logFilter.BorderStyle = BorderStyle.FixedSingle;
         _logFilter.AccessibleName = "Filter log entries";
-        _logFilter.TextChanged += (_, _) => RefreshLog();
+        _logFilter.TextChanged += (_, _) => RefreshLog(force: true);
 
         _logPanel.Controls.AddRange(new Control[]
             { PanelTitle("Log"), _logBox, refresh, export, filterLabel, _logFilter });
@@ -1187,7 +1293,7 @@ internal sealed class MainForm : Form
             item.Click += (_, _) => EnableControl(captured);
             _trayEnableItem.DropDownItems.Add(item);
         }
-        _trayExtendItem.Click += (_, _) => _bridge.Extend();
+        _trayExtendItem.Click += (_, _) => ExtendWithFeedback();
         _trayStopItem.Click += (_, _) => _bridge.Stop("stopped_locally");
 
         _trayBarsItem.CheckOnClick = true;
@@ -1238,21 +1344,33 @@ internal sealed class MainForm : Form
         _tray.DoubleClick += (_, _) => ToggleWindow();
         _tray.BalloonTipClosed += (_, _) =>
         {
-            _warningBalloonActive = false;
-            _downloadBalloonFolder = null;
+            // Identity matters: closing one balloon must not clear
+            // another balloon's pending click action.
+            if (_balloonKind == BalloonKind.Warning)
+                _warningBalloonActive = false;
+            if (_balloonKind == BalloonKind.Download)
+                _downloadBalloonFolder = null;
+            _balloonKind = BalloonKind.None;
         };
         _tray.BalloonTipClicked += (_, _) =>
         {
-            if (_downloadBalloonFolder is { } folder)
+            var kind = _balloonKind;
+            _balloonKind = BalloonKind.None;
+            switch (kind)
             {
-                _downloadBalloonFolder = null;
-                OpenFolder(folder);
-            }
-            // Clicking the "ending soon" warning extends the session.
-            else if (_warningBalloonActive)
-            {
-                _warningBalloonActive = false;
-                _bridge.Extend();
+                case BalloonKind.Download when _downloadBalloonFolder is { } folder:
+                    _downloadBalloonFolder = null;
+                    OpenFolder(folder);
+                    break;
+                // Clicking the "ending soon" warning extends the session.
+                case BalloonKind.Warning when _warningBalloonActive:
+                    _warningBalloonActive = false;
+                    ExtendWithFeedback();
+                    break;
+                case BalloonKind.Audit:
+                case BalloonKind.Session:
+                    ShowFromSecondInstance();
+                    break;
             }
         };
     }
@@ -1279,13 +1397,115 @@ internal sealed class MainForm : Form
         _logPanel.Visible = name == "Log";
         _settingsPanel.Visible = name == "Settings";
         if (name == "Chat") _chatHost.BringToFront();
-        if (name == "Log") RefreshLog();
+        if (name == "Log") RefreshLog(force: true);
         if (name == "Settings") RefreshSettingsInfo();
         if (name == "Control")
         {
             RefreshControlUi();
             _ = RefreshTailscaleAsync();
         }
+    }
+
+
+    private void ShowBalloon(BalloonKind kind, int timeoutMs, string text,
+        ToolTipIcon icon)
+    {
+        _balloonKind = kind;
+        _tray.ShowBalloonTip(timeoutMs, "Mem", text, icon);
+    }
+
+    /// <summary>Extend with honest feedback: new end time, or that the
+    /// 60-minute cap is already reached — never silent.</summary>
+    private void ExtendWithFeedback()
+    {
+        if (_bridge.Extend())
+        {
+            ShowBalloon(BalloonKind.Session, 4000,
+                $"Control extended until {_bridge.ExpiresAt:HH:mm}.",
+                ToolTipIcon.Info);
+        }
+        else if (_bridge.State != ControlState.Off)
+        {
+            ShowBalloon(BalloonKind.Session, 4000,
+                "Control is already at the 60-minute cap; it cannot " +
+                "be extended further right now.", ToolTipIcon.Info);
+        }
+        RefreshControlUi();
+    }
+
+    private void GoBack()
+    {
+        ShowSection("Chat");
+        if (_webReady && _web.CoreWebView2 is { CanGoBack: true } core)
+            core.GoBack();
+    }
+
+    private void GoForward()
+    {
+        ShowSection("Chat");
+        if (_webReady && _web.CoreWebView2 is { CanGoForward: true } core)
+            core.GoForward();
+    }
+
+    private void RefreshHistoryButtons()
+    {
+        var core = _webReady ? _web.CoreWebView2 : null;
+        _backButton.Enabled = core is { CanGoBack: true };
+        _forwardButton.Enabled = core is { CanGoForward: true };
+        _backButton.Invalidate();
+        _forwardButton.Invalidate();
+    }
+
+    /// <summary>Keeps a usable part of the window on a connected
+    /// screen (monitor unplugged, resolution changed).</summary>
+    private void EnsureOnScreen()
+    {
+        if (WindowState != FormWindowState.Normal) return;
+        var areas = Screen.AllScreens
+            .Select(s => new RectI(s.WorkingArea.X, s.WorkingArea.Y,
+                s.WorkingArea.Width, s.WorkingArea.Height))
+            .ToList();
+        var (x, y) = WindowPlacement.EnsureOnScreen(
+            Location.X, Location.Y, Width, Height, areas);
+        if (x != Location.X || y != Location.Y)
+            Location = new Point(x, y);
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (!IsDisposed && IsHandleCreated)
+            BeginInvoke(() => { _lastLayoutKey = null; EnsureOnScreen(); ApplyResponsiveLayout(); });
+    }
+
+    /// <summary>Opens an external URI, reporting failure instead of
+    /// swallowing it.</summary>
+    private void OpenExternalWithFeedback(string uri)
+    {
+        try
+        {
+            using var proc = Process.Start(
+                new ProcessStartInfo(uri) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            ShowBalloon(BalloonKind.Info, 6000,
+                $"Could not open that link ({ex.Message}).", ToolTipIcon.Warning);
+        }
+    }
+
+    /// <summary>App-protocol links (steam:, etc.) ask first; the page
+    /// cannot launch local apps silently.</summary>
+    private void ConfirmExternalScheme(string uri)
+    {
+        _ = Task.Run(async () =>
+        {
+            bool allowed = await ShowConfirmAsync(
+                "Open in another app?",
+                "The page wants to open this link in another app on this PC.",
+                uri, timeoutSeconds: 60);
+            if (allowed && !IsDisposed)
+                BeginInvoke(() => OpenExternalWithFeedback(uri));
+        });
     }
 
     private void GoHome()
@@ -1433,6 +1653,7 @@ internal sealed class MainForm : Form
             $"Chat zoom: {Math.Round(_settings.Zoom * 100)}%  (Ctrl + / Ctrl - / Ctrl 0)\r\n\r\n" +
             "Shortcuts:\r\n" +
             "Ctrl+1 Chat   Ctrl+2 Control   Ctrl+3 Log   Ctrl+, Settings\r\n" +
+            "Alt+Left / Alt+Right — back / forward\r\n" +
             "F11 or Ctrl+Shift+B — hide / show sidebar\r\n" +
             "Ctrl+Shift+M — show / hide window (global)" +
             (_hotkeyRegistered
@@ -1445,6 +1666,7 @@ internal sealed class MainForm : Form
                 : "Running with normal permissions (not administrator).\r\n") +
             "Clearing the cache removes only cached files; cookies and your " +
             "muse.ai sign-in are kept.\r\n\r\n" +
+            $"WebView2 Runtime: {_runtimeVersion ?? "not detected yet"}\r\n" +
             $"Data folder: {AppSettings.DataDir}\r\n" +
             $"Audit log: {_audit.FilePath}";
     }
@@ -1760,20 +1982,53 @@ internal sealed class MainForm : Form
         }
     }
 
-    private void RefreshLog()
+    private const int EmGetFirstVisibleLine = 0x00CE;
+    private const int EmLineScroll = 0x00B6;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg,
+        IntPtr wParam, IntPtr lParam);
+
+    /// <summary>Refreshes the log without stealing the user's place:
+    /// auto-refresh is skipped while they have a selection, and the
+    /// scroll position/selection survive a refresh. Manual refresh
+    /// (button/filter) always applies and jumps to the newest entry.</summary>
+    private void RefreshLog(bool force = false)
     {
+        if (!force && _logBox.SelectionLength > 0) return;
         var lines = _audit.ReadRecentText(200);
         string filter = _logFilter.Text.Trim();
         if (filter.Length > 0)
             lines = lines.Where(line => line.Contains(filter,
                 StringComparison.OrdinalIgnoreCase)).ToList();
-        _logBox.Text = lines.Count > 0
+        string text = lines.Count > 0
             ? string.Join("\r\n", lines)
             : filter.Length > 0
                 ? "No log entries match the filter."
                 : "No audit events yet. Events appear here when control is used.";
-        _logBox.SelectionStart = _logBox.TextLength;
-        _logBox.ScrollToCaret();
+        if (text == _logBox.Text) return;
+        int selStart = _logBox.SelectionStart;
+        int selLength = _logBox.SelectionLength;
+        int firstLine = _logBox.IsHandleCreated
+            ? SendMessage(_logBox.Handle, EmGetFirstVisibleLine,
+                IntPtr.Zero, IntPtr.Zero).ToInt32()
+            : 0;
+        bool atEnd = selStart >= _logBox.TextLength - 1;
+        _logBox.Text = text;
+        if (force || atEnd)
+        {
+            _logBox.SelectionStart = _logBox.TextLength;
+            _logBox.ScrollToCaret();
+        }
+        else
+        {
+            _logBox.SelectionStart = Math.Min(selStart, _logBox.TextLength);
+            _logBox.SelectionLength = Math.Min(selLength,
+                _logBox.TextLength - _logBox.SelectionStart);
+            if (_logBox.IsHandleCreated && firstLine > 0)
+                SendMessage(_logBox.Handle, EmLineScroll,
+                    IntPtr.Zero, (IntPtr)firstLine);
+        }
     }
 
     private void ExportLog()
@@ -1820,9 +2075,40 @@ internal sealed class MainForm : Form
         if (_bridge.TryMarkTwoMinuteWarning())
         {
             _warningBalloonActive = true;
-            _tray.ShowBalloonTip(8000, "Mem",
+            ShowBalloon(BalloonKind.Warning, 8000,
                 "Control session ends in about 2 minutes. Click to extend by 15 minutes.",
                 ToolTipIcon.Warning);
+        }
+        // Low-memory mode after a minute hidden in the tray (gaming):
+        // scripts/network keep running, unlike a full suspend.
+        if (!Visible && _webReady && _web.CoreWebView2 is not null)
+        {
+            _hiddenSince ??= DateTime.UtcNow;
+            if (!_lowMemoryMode &&
+                DateTime.UtcNow - _hiddenSince > TimeSpan.FromSeconds(60))
+            {
+                _lowMemoryMode = true;
+                try
+                {
+                    _web.CoreWebView2.MemoryUsageTargetLevel =
+                        CoreWebView2MemoryUsageTargetLevel.Low;
+                }
+                catch { /* older runtime: keep normal level */ }
+            }
+        }
+        else
+        {
+            _hiddenSince = null;
+            if (_lowMemoryMode && _webReady && _web.CoreWebView2 is not null)
+            {
+                _lowMemoryMode = false;
+                try
+                {
+                    _web.CoreWebView2.MemoryUsageTargetLevel =
+                        CoreWebView2MemoryUsageTargetLevel.Normal;
+                }
+                catch { /* ignore */ }
+            }
         }
         if (_section == "Log" && ++_logRefreshTick >= 4)
         {
@@ -1840,6 +2126,18 @@ internal sealed class MainForm : Form
             ? $"  {remaining.Minutes + remaining.Hours * 60:00}:{remaining.Seconds:00}"
             : "";
 
+        // Session-ended notification (expiry or stop while hidden).
+        if (_prevControlState is { } prev && prev != ControlState.Off &&
+            state == ControlState.Off)
+        {
+            ShowBalloon(BalloonKind.Session, 5000,
+                "Control session ended. No port is open.", ToolTipIcon.Info);
+        }
+        _prevControlState = state;
+        string uiKey = $"{state}|{countdown}|{_layoutTier}|{_audit.Healthy}|" +
+            $"{_bridge.LastFailure}|{_bridge.ListenAddress}";
+        if (uiKey == _lastControlUiKey) return;
+        _lastControlUiKey = uiKey;
         bool compact = _layoutTier > 0;
         (_statusLabel.Text, _statusLabel.ForeColor) = state switch
         {
@@ -1938,12 +2236,15 @@ internal sealed class MainForm : Form
         string title, string message, string detail, int timeoutSeconds)
     {
         var completion = new TaskCompletionSource<bool>();
+        int queuePosition = Interlocked.Increment(ref _confirmPending);
         void Show()
         {
             try
             {
                 using var dialog = new ConfirmDialog(title, message, detail,
-                    timeoutSeconds, _settings.InterfaceFontSize);
+                    timeoutSeconds, _settings.InterfaceFontSize,
+                    queuePosition,
+                    () => _bridge.Stop("stopped_from_confirm_dialog"));
                 dialog.ShowDialog(Visible ? this : null);
                 completion.TrySetResult(dialog.Allowed);
             }
@@ -1951,11 +2252,18 @@ internal sealed class MainForm : Form
             {
                 completion.TrySetResult(false);
             }
+            finally
+            {
+                Interlocked.Decrement(ref _confirmPending);
+            }
         }
         try
         {
             if (IsDisposed || !IsHandleCreated)
+            {
+                Interlocked.Decrement(ref _confirmPending);
                 completion.TrySetResult(false);
+            }
             else if (InvokeRequired)
                 BeginInvoke(Show);
             else
@@ -1963,6 +2271,7 @@ internal sealed class MainForm : Form
         }
         catch
         {
+            Interlocked.Decrement(ref _confirmPending);
             completion.TrySetResult(false);
         }
         return completion.Task;
@@ -2027,16 +2336,20 @@ internal sealed class MainForm : Form
 
     private void ToggleWindow()
     {
-        if (Visible && WindowState != FormWindowState.Minimized)
+        if (Visible && WindowState != FormWindowState.Minimized && _isActive)
         {
             Hide();
         }
         else
         {
+            // Visible but behind another app: bring to front instead
+            // of hiding (the hotkey means "show me Mem" first).
             Show();
             if (WindowState == FormWindowState.Minimized)
                 WindowState = FormWindowState.Normal;
+            EnsureOnScreen();
             Activate();
+            BringToFront();
         }
     }
 
@@ -2053,9 +2366,14 @@ internal sealed class MainForm : Form
             return;
         }
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        _urlSaveTimer.Dispose();
         _saveTimer.Stop();
         _saveTimer.Dispose();
         _bridge.Dispose();
+        _cursorOverlay?.Dispose();
         _uiTimer.Dispose();
         UnregisterHotKey(Handle, HotkeyId);
         _tray.Visible = false;
@@ -2072,7 +2390,7 @@ internal sealed class MainForm : Form
         if (!_hotkeyRegistered)
         {
             _hotkeyRegistered = RegisterHotKey(Handle, HotkeyId,
-                ModControl | ModShift, (uint)Keys.M);
+                ModControl | ModShift | ModNoRepeat, (uint)Keys.M);
         }
     }
 
@@ -2124,6 +2442,12 @@ internal sealed class MainForm : Form
             case Keys.Control | Keys.Home:
                 GoHome();
                 return true;
+            case Keys.Alt | Keys.Left:
+                GoBack();
+                return true;
+            case Keys.Alt | Keys.Right:
+                GoForward();
+                return true;
         }
         return base.ProcessCmdKey(ref msg, keyData);
     }
@@ -2148,13 +2472,27 @@ internal sealed class MainForm : Form
         {
             string userData = Path.Combine(AppSettings.DataDir, "WebView2");
             Directory.CreateDirectory(userData);
+            try
+            {
+                _runtimeVersion = CoreWebView2Environment
+                    .GetAvailableBrowserVersionString(userData);
+            }
+            catch { _runtimeVersion = null; }
             var env = await CoreWebView2Environment.CreateAsync(null, userData);
+            _webEnv = env;
             if (IsDisposed) return;
             await web.EnsureCoreWebView2Async(env);
             if (IsDisposed || !ReferenceEquals(_web, web)) return;
             var core = web.CoreWebView2;
 
             core.Settings.IsStatusBarEnabled = false;
+            // Dark profile: page popups/menus follow the dark shell.
+            try
+            {
+                core.Profile.PreferredColorScheme =
+                    CoreWebView2PreferredColorScheme.Dark;
+            }
+            catch { /* older runtime */ }
             // Sharpness: with PerMonitorV2 (Program.Main) the WinForms
             // WebView2 control sets its controller RasterizationScale to
             // this monitor's scale factor and tracks monitor changes, so
@@ -2192,12 +2530,21 @@ internal sealed class MainForm : Form
                     } else if (e.ctrlKey && e.key === 'Home') {
                         e.preventDefault();
                         window.chrome.webview.postMessage('mem:nav-home');
+                    } else if (e.altKey && e.key === 'ArrowLeft') {
+                        e.preventDefault();
+                        window.chrome.webview.postMessage('mem:nav-back');
+                    } else if (e.altKey && e.key === 'ArrowRight') {
+                        e.preventDefault();
+                        window.chrome.webview.postMessage('mem:nav-forward');
                     }
                 }, true);");
 
             core.WebMessageReceived += (_, args) =>
             {
-                // Only exact known strings are honored; anything else is ignored.
+                // Source-verified: only a muse.ai page may drive the
+                // shell, and only with exact known strings.
+                if (!UrlClassifier.IsTrustedMessageSource(args.Source))
+                    return;
                 switch (args.TryGetWebMessageAsString())
                 {
                     case "mem:toggle-bars": ToggleBars(); break;
@@ -2209,39 +2556,130 @@ internal sealed class MainForm : Form
                     case "mem:nav-log": ShowSection("Log"); break;
                     case "mem:nav-settings": ShowSection("Settings"); break;
                     case "mem:nav-home": GoHome(); break;
+                    case "mem:nav-back": GoBack(); break;
+                    case "mem:nav-forward": GoForward(); break;
                 }
             };
 
-            core.NewWindowRequested += (_, args) =>
+            // Explicit permission policy: muse.ai may ask for mic/
+            // camera/notifications/clipboard (local dialog, once);
+            // everything else is denied without a prompt.
+            core.PermissionRequested += async (_, args) =>
             {
-                // External links open in the default browser; muse.ai stays inside.
-                if (Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri) &&
-                    !uri.Host.EndsWith("muse.ai", StringComparison.OrdinalIgnoreCase))
+                var decision = PermissionPolicy.Decide(
+                    args.PermissionKind.ToString(), args.Uri);
+                if (decision == PermissionDecision.Deny)
                 {
-                    args.Handled = true;
-                    OpenExternal(args.Uri);
+                    args.State = CoreWebView2PermissionState.Deny;
+                    return;
+                }
+                var deferral = args.GetDeferral();
+                try
+                {
+                    bool allowed = await ShowConfirmAsync(
+                        "Page permission request",
+                        $"muse.ai asks for {args.PermissionKind} access. " +
+                        "This applies once, for this request only.",
+                        args.Uri, timeoutSeconds: 60);
+                    args.State = allowed
+                        ? CoreWebView2PermissionState.Allow
+                        : CoreWebView2PermissionState.Deny;
+                }
+                catch
+                {
+                    args.State = CoreWebView2PermissionState.Deny;
+                }
+                finally
+                {
+                    deferral.Complete();
+                }
+            };
+
+            core.NewWindowRequested += async (_, args) =>
+            {
+                switch (UrlClassifier.Classify(args.Uri))
+                {
+                    case UrlKind.Internal:
+                    case UrlKind.ChildWindow:
+                        // Real child window sharing the profile, so
+                        // about:blank sign-in popups keep window.opener.
+                        await OpenChildWindowAsync(args);
+                        break;
+                    case UrlKind.ExternalWeb:
+                    case UrlKind.ExternalSchemeAllowed:
+                        args.Handled = true;
+                        OpenExternalWithFeedback(args.Uri);
+                        break;
+                    case UrlKind.ExternalSchemeConfirm:
+                        args.Handled = true;
+                        ConfirmExternalScheme(args.Uri);
+                        break;
+                    default:
+                        args.Handled = true;
+                        ShowBalloon(BalloonKind.Info, 5000,
+                            "Mem blocked that link type for safety.",
+                            ToolTipIcon.Warning);
+                        break;
                 }
             };
 
             core.NavigationStarting += (_, args) =>
             {
-                if (Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri) &&
-                    uri.Scheme is not ("http" or "https" or "about" or "data"))
+                switch (UrlClassifier.Classify(args.Uri))
                 {
-                    args.Cancel = true;
-                    OpenExternal(args.Uri);
-                    return;
+                    case UrlKind.Internal:
+                    case UrlKind.ChildWindow:
+                        _loadingStrip.Visible = true;
+                        _loadingStrip.BringToFront();
+                        break;
+                    case UrlKind.ExternalWeb:
+                    case UrlKind.ExternalSchemeAllowed:
+                        // External navigation never swallows the chat:
+                        // it opens in the default browser instead.
+                        args.Cancel = true;
+                        OpenExternalWithFeedback(args.Uri);
+                        break;
+                    case UrlKind.ExternalSchemeConfirm:
+                        args.Cancel = true;
+                        ConfirmExternalScheme(args.Uri);
+                        break;
+                    default:
+                        args.Cancel = true;
+                        ShowBalloon(BalloonKind.Info, 5000,
+                            "Mem blocked that link type for safety.",
+                            ToolTipIcon.Warning);
+                        break;
                 }
-                _loadingStrip.Visible = true;
-                _loadingStrip.BringToFront();
             };
+
+            try
+            {
+                core.LaunchingExternalUriScheme += (_, args) =>
+                {
+                    switch (UrlClassifier.Classify(args.Uri))
+                    {
+                        case UrlKind.ExternalSchemeAllowed:
+                            break; // mailto:/tel: hand off silently
+                        case UrlKind.ExternalSchemeConfirm:
+                            args.Cancel = true;
+                            ConfirmExternalScheme(args.Uri);
+                            break;
+                        default:
+                            args.Cancel = true;
+                            break;
+                    }
+                };
+            }
+            catch { /* older runtime without the event */ }
 
             core.NavigationCompleted += (_, args) =>
             {
                 _loadingStrip.Visible = false;
+                RefreshHistoryButtons();
                 if (args.IsSuccess)
                 {
                     _errorPanel.Visible = false;
+                    _rendererReloadAttempted = false;
                     SaveLastUrl(core.Source);
                 }
                 else if (args.WebErrorStatus !=
@@ -2252,16 +2690,45 @@ internal sealed class MainForm : Form
                 }
             };
 
-            core.SourceChanged += (_, _) => SaveLastUrl(core.Source);
+            core.SourceChanged += (_, _) =>
+            {
+                SaveLastUrl(core.Source);
+                RefreshHistoryButtons();
+            };
+            core.HistoryChanged += (_, _) => RefreshHistoryButtons();
 
             core.ProcessFailed += (_, args) =>
             {
                 if (!ReferenceEquals(_web, web)) return; // stale control
-                _webReady = false;
-                _webProcessFailed = true;
-                ShowPageError(
-                    $"The browser process stopped ({args.ProcessFailedKind}). " +
-                    "Retry rebuilds the browser view.");
+                switch (ProcessFailurePolicy.Decide(
+                    args.ProcessFailedKind.ToString(),
+                    _rendererReloadAttempted))
+                {
+                    case ProcessRecovery.ReloadOnce:
+                        // Renderer death (often GPU pressure while
+                        // gaming): one automatic reload first.
+                        _rendererReloadAttempted = true;
+                        _loadingStrip.Visible = true;
+                        _loadingStrip.BringToFront();
+                        try { web.Reload(); }
+                        catch { /* error panel via next failure */ }
+                        break;
+                    case ProcessRecovery.Wait:
+                        // Unresponsive is not dead: wait, keep state.
+                        _loadingLabel.Text = "Page is busy…";
+                        _loadingStrip.Visible = true;
+                        _loadingStrip.BringToFront();
+                        break;
+                    case ProcessRecovery.Ignore:
+                        break; // utility/gpu process: page unaffected
+                    default:
+                        _webReady = false;
+                        _webProcessFailed = true;
+                        ShowPageError(
+                            $"The browser process stopped ({args.ProcessFailedKind}). " +
+                            "Retry rebuilds the browser view.");
+                        break;
+                }
             };
 
             core.DownloadStarting += (_, args) =>
@@ -2289,14 +2756,14 @@ internal sealed class MainForm : Form
                         CoreWebView2DownloadState.Completed)
                     {
                         _downloadBalloonFolder = downloads;
-                        _tray.ShowBalloonTip(4000, "Mem",
+                        ShowBalloon(BalloonKind.Download, 4000,
                             $"Download finished: {Path.GetFileName(target)}" +
                             "\r\nClick to open the folder.", ToolTipIcon.Info);
                     }
                     else if (args.DownloadOperation.State ==
                              CoreWebView2DownloadState.Interrupted)
                     {
-                        _tray.ShowBalloonTip(4000, "Mem",
+                        ShowBalloon(BalloonKind.Info, 4000,
                             $"Download failed: {Path.GetFileName(target)} " +
                             $"({args.DownloadOperation.InterruptReason})",
                             ToolTipIcon.Warning);
@@ -2306,6 +2773,7 @@ internal sealed class MainForm : Form
 
             _webReady = true;
             _errorPanel.Visible = false;
+            RefreshHistoryButtons();
             // Restore the last muse.ai page (validated); home otherwise.
             web.Source = new Uri(AppSettings.IsMuseUrl(_settings.LastUrl)
                 ? _settings.LastUrl!
@@ -2322,12 +2790,103 @@ internal sealed class MainForm : Form
         }
     }
 
+
+    /// <summary>Real child window for muse.ai popups and about:blank
+    /// sign-in shells: same profile/environment, dark shell, external
+    /// https navigation allowed inside (identity providers), app
+    /// protocols still confirmed, dangerous schemes blocked.</summary>
+    private async Task OpenChildWindowAsync(
+        CoreWebView2NewWindowRequestedEventArgs args)
+    {
+        var deferral = args.GetDeferral();
+        try
+        {
+            var form = new Form
+            {
+                Text = "Mem",
+                BackColor = Bg,
+                ForeColor = TextMain,
+                Width = 900,
+                Height = 700,
+                StartPosition = FormStartPosition.CenterScreen,
+                Icon = _iconOff
+            };
+            var child = new WebView2
+            {
+                Dock = DockStyle.Fill,
+                DefaultBackgroundColor = Bg
+            };
+            form.Controls.Add(child);
+            form.Shown += (_, _) => DarkTitleBar.Apply(form.Handle);
+            await child.EnsureCoreWebView2Async(_webEnv);
+            var core = child.CoreWebView2;
+            try
+            {
+                core.Profile.PreferredColorScheme =
+                    CoreWebView2PreferredColorScheme.Dark;
+            }
+            catch { /* older runtime */ }
+            core.Settings.IsStatusBarEnabled = false;
+            core.DocumentTitleChanged += (_, _) =>
+            {
+                if (!form.IsDisposed && core.DocumentTitle.Length > 0)
+                    form.Text = core.DocumentTitle;
+            };
+            core.WindowCloseRequested += (_, _) =>
+            {
+                if (!form.IsDisposed) form.Close();
+            };
+            core.NavigationStarting += (_, nav) =>
+            {
+                switch (UrlClassifier.Classify(nav.Uri))
+                {
+                    case UrlKind.Internal:
+                    case UrlKind.ChildWindow:
+                    case UrlKind.ExternalWeb:
+                        break; // sign-in providers navigate inside
+                    case UrlKind.ExternalSchemeAllowed:
+                        nav.Cancel = true;
+                        OpenExternalWithFeedback(nav.Uri);
+                        break;
+                    case UrlKind.ExternalSchemeConfirm:
+                        nav.Cancel = true;
+                        ConfirmExternalScheme(nav.Uri);
+                        break;
+                    default:
+                        nav.Cancel = true;
+                        break;
+                }
+            };
+            core.PermissionRequested += (_, perm) =>
+            {
+                // Child windows never get device permissions silently.
+                perm.State = CoreWebView2PermissionState.Deny;
+            };
+            args.NewWindow = core;
+            args.Handled = true;
+            form.Show(this);
+        }
+        catch
+        {
+            args.Handled = true;
+            ShowBalloon(BalloonKind.Info, 6000,
+                "Mem could not open that popup window.", ToolTipIcon.Warning);
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
     private void SaveLastUrl(string? url)
     {
         if (!AppSettings.IsMuseUrl(url)) return;
-        if (_settings.LastUrl == url) return;
-        _settings.LastUrl = url;
-        _settings.Save();
+        if (_settings.LastUrl == url && _pendingLastUrl is null) return;
+        // Debounced: SPA navigation fires this constantly; writing
+        // settings (twice, with backup) per event is waste.
+        _pendingLastUrl = url;
+        _urlSaveTimer.Stop();
+        _urlSaveTimer.Start();
     }
 
     private static string UniquePath(string path)
@@ -2343,16 +2902,4 @@ internal sealed class MainForm : Form
         }
     }
 
-    private static void OpenExternal(string uri)
-    {
-        try
-        {
-            using var browser = Process.Start(
-                new ProcessStartInfo(uri) { UseShellExecute = true });
-        }
-        catch
-        {
-            // No default browser handler; nothing else to do.
-        }
-    }
 }
