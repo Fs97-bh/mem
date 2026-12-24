@@ -1,4 +1,4 @@
-# Mem
+# Mem 4.0.14
 
 [![CI](https://github.com/Fs97-bh/mem/actions/workflows/ci.yml/badge.svg)](https://github.com/Fs97-bh/mem/actions/workflows/ci.yml)
 
@@ -20,6 +20,10 @@ turned control on.
 - Single instance, tray icon, optional start-with-Windows (off by default,
   starts minimized with control off), settings export/import with a change
   summary, and a searchable audit log.
+- A second, point-only assistant cursor overlay (white arrow with a
+  blue-to-violet glow and click ripple) that can indicate things on
+  screen during an approved session; it cannot click, type, or move
+  your mouse.
 - Light Tailscale integration: shows status/address, can install from the
   official source and start/stop Tailscale. Tailscale itself stays a
   separate app that updates itself.
@@ -64,7 +68,7 @@ do not approve a pairing or command you did not initiate.
   (present on most current Windows installs)
 - [Tailscale](https://tailscale.com/download/windows), only if you use the
   control bridge
-- .NET 8 SDK, only to build from source
+- .NET 10 SDK, only to build from source
 
 ## Build and test
 

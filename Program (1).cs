@@ -1,0 +1,514 @@
+using Mem;
+
+// Minimal test runner: each Check is one assertion; any failure
+// prints FAIL and makes the process exit non-zero.
+
+int passed = 0, failed = 0;
+void Check(string name, bool condition)
+{
+    if (condition) { passed++; Console.WriteLine($"PASS {name}"); }
+    else { failed++; Console.WriteLine($"FAIL {name}"); }
+}
+void Eq<T>(string name, T expected, T actual) =>
+    Check($"{name} (expected {expected}, got {actual})",
+        EqualityComparer<T>.Default.Equals(expected, actual));
+
+// ---------- split exemptions (the 4.0.9 security fix) ----------
+{
+    var ex = new SessionExemptions();
+    Check("nothing exempt initially",
+        !ex.IsExempt(ConfirmKind.Execution, true) &&
+        !ex.IsExempt(ConfirmKind.SessionAction, true));
+    ex.Grant(ConfirmKind.SessionAction, reduceConfirmations: true);
+    Check("open/launch/write approval does NOT unlock execution",
+        !ex.IsExempt(ConfirmKind.Execution, true));
+    Check("session-action approval covers session actions",
+        ex.IsExempt(ConfirmKind.SessionAction, true));
+    Check("always-confirm is never exempt",
+        !ex.IsExempt(ConfirmKind.Always, true));
+    ex.Grant(ConfirmKind.Execution, reduceConfirmations: true);
+    Check("execution approval covers execution",
+        ex.IsExempt(ConfirmKind.Execution, true));
+    Check("reduce-off means no exemption applies",
+        !ex.IsExempt(ConfirmKind.Execution, false) &&
+        !ex.IsExempt(ConfirmKind.SessionAction, false));
+    ex.Reset();
+    Check("reset clears both exemptions",
+        !ex.IsExempt(ConfirmKind.Execution, true) &&
+        !ex.IsExempt(ConfirmKind.SessionAction, true));
+    var ex2 = new SessionExemptions();
+    ex2.Grant(ConfirmKind.Execution, reduceConfirmations: false);
+    Check("granting with reduce-off stores nothing",
+        !ex2.IsExempt(ConfirmKind.Execution, true));
+    ex2.Grant(ConfirmKind.Always, reduceConfirmations: true);
+    Check("always-confirm grant stores nothing",
+        !ex2.IsExempt(ConfirmKind.Execution, true) &&
+        !ex2.IsExempt(ConfirmKind.SessionAction, true));
+}
+
+// ---------- path validation ----------
+{
+    Eq("plain path", @"C:\Users\fadhel\file.txt",
+        PathValidation.TryValidate(@"C:\Users\fadhel\file.txt", out _));
+    Eq("forward slashes normalized", @"C:\Users\fadhel\file.txt",
+        PathValidation.TryValidate("C:/Users/fadhel/file.txt", out _));
+    Eq("dot segments resolved", @"C:\Users\file.txt",
+        PathValidation.TryValidate(@"C:\Users\.\sub\..\file.txt", out _));
+    Eq("drive root", @"C:\",
+        PathValidation.TryValidate(@"C:\", out _));
+    Check("drive root detected", PathValidation.IsDriveRoot(@"C:\"));
+    Check("UNC backslash rejected",
+        PathValidation.TryValidate(@"\\attacker\share\file", out _) is null);
+    Check("UNC forward-slash rejected (the bypass)",
+        PathValidation.TryValidate("//attacker/share/file", out _) is null);
+    Check("UNC mixed separators rejected",
+        PathValidation.TryValidate(@"/\attacker\share", out _) is null &&
+        PathValidation.TryValidate(@"\/attacker/share", out _) is null);
+    Check("device path rejected",
+        PathValidation.TryValidate(@"\\.\PhysicalDrive0", out _) is null &&
+        PathValidation.TryValidate("//./PhysicalDrive0", out _) is null);
+    Check("extended path rejected",
+        PathValidation.TryValidate(@"\\?\C:\file", out _) is null);
+    Check("ADS rejected",
+        PathValidation.TryValidate(@"C:\file.txt:stream", out _) is null);
+    Check("relative path rejected",
+        PathValidation.TryValidate(@"Users\file.txt", out _) is null &&
+        PathValidation.TryValidate("file.txt", out _) is null &&
+        PathValidation.TryValidate(@"\file.txt", out _) is null);
+    Check("drive-relative rejected",
+        PathValidation.TryValidate(@"C:file.txt", out _) is null);
+    Check("empty rejected",
+        PathValidation.TryValidate("", out _) is null &&
+        PathValidation.TryValidate(null, out _) is null);
+    Check(".. cannot escape drive root",
+        PathValidation.TryValidate(@"C:\..\..\Windows", out _) == @"C:\Windows");
+
+    foreach (string ext in new[]
+             { "exe", "bat", "cmd", "ps1", "lnk", "msi", "com", "scr",
+               "vbs", "js", "jar", "EXE", "Ps1" })
+        Check($"open refuses .{ext}",
+            PathValidation.HasExecutableExtension($@"C:\x\file.{ext}"));
+    foreach (string ext in new[] { "txt", "png", "pdf", "docx", "zip" })
+        Check($"open allows .{ext}",
+            !PathValidation.HasExecutableExtension($@"C:\x\file.{ext}"));
+    Check("dot in folder name is not an extension",
+        !PathValidation.HasExecutableExtension(@"C:\my.folder\file"));
+}
+
+// ---------- session timing ----------
+{
+    var now = new DateTimeOffset(2026, 12, 23, 22, 0, 0, TimeSpan.Zero);
+    Check("not expired before deadline",
+        !SessionTiming.IsExpired(now, now.AddMinutes(1)));
+    Check("expired at deadline",
+        SessionTiming.IsExpired(now, now));
+    Eq("remaining", TimeSpan.FromMinutes(5),
+        SessionTiming.Remaining(now, now.AddMinutes(5)));
+    Eq("remaining floors at zero", TimeSpan.Zero,
+        SessionTiming.Remaining(now, now.AddMinutes(-5)));
+    Eq("extend +15", now.AddMinutes(45),
+        SessionTiming.Extend(now, now.AddMinutes(30)));
+    Eq("extend capped at 60 remaining", now.AddMinutes(60),
+        SessionTiming.Extend(now, now.AddMinutes(50)));
+    Check("extend at cap refused",
+        SessionTiming.Extend(now, now.AddMinutes(60)) is null);
+    Check("extend after expiry refused",
+        SessionTiming.Extend(now, now.AddMinutes(-1)) is null);
+}
+
+// ---------- HTTP request-head parsing ----------
+{
+    var head = HttpRequestParser.ParseHead(
+        "POST /exec/powershell?x=1 HTTP/1.1\r\nHost: 100.1.2.3\r\n" +
+        "Authorization: Bearer abc\r\nContent-Length: 42");
+    Check("head parsed", head is not null);
+    Eq("method", "POST", head!.Method);
+    Eq("query stripped", "/exec/powershell", head.Path);
+    Eq("content length", 42, head.ContentLength);
+    Eq("header case-insensitive", "Bearer abc",
+        head.Headers["authorization"]);
+    Check("chunked detected",
+        HttpRequestParser.ParseHead(
+            "POST /pair HTTP/1.1\r\nTransfer-Encoding: chunked")!.Chunked);
+    Check("expect-continue detected",
+        HttpRequestParser.ParseHead(
+            "POST /pair HTTP/1.1\r\nExpect: 100-continue")!.ExpectContinue);
+    Check("bad request line rejected",
+        HttpRequestParser.ParseHead("GARBAGE") is null &&
+        HttpRequestParser.ParseHead("GET /only-two") is null &&
+        HttpRequestParser.ParseHead("GET /x FTP/1.0") is null);
+    Check("bad content-length rejected",
+        HttpRequestParser.ParseHead(
+            "POST /pair HTTP/1.1\r\nContent-Length: -5") is null &&
+        HttpRequestParser.ParseHead(
+            "POST /pair HTTP/1.1\r\nContent-Length: lots") is null);
+    Eq("no content-length means zero", 0,
+        HttpRequestParser.ParseHead("GET /health HTTP/1.1")!.ContentLength);
+}
+
+// ---------- pairing rate limit ----------
+{
+    var limiter = new PairingRateLimiter();
+    var t0 = new DateTimeOffset(2026, 12, 23, 22, 0, 0, TimeSpan.Zero);
+    Eq("first prompt allowed", 0, limiter.RetryAfterSeconds(t0));
+    limiter.RecordPrompt(t0);
+    limiter.RecordDenial(t0);
+    Check("cooldown after denial",
+        limiter.RetryAfterSeconds(t0.AddSeconds(5)) > 0);
+    Eq("cooldown ends", 0,
+        limiter.RetryAfterSeconds(t0.AddSeconds(31)));
+    var flood = new PairingRateLimiter();
+    for (int i = 0; i < PairingRateLimiter.MaxPrompts; i++)
+        flood.RecordPrompt(t0.AddSeconds(i));
+    Check("prompt flood capped",
+        flood.RetryAfterSeconds(t0.AddMinutes(1)) > 0);
+    Eq("window slides open", 0,
+        flood.RetryAfterSeconds(t0.AddMinutes(11)));
+    flood.Reset();
+    Eq("reset clears limit", 0, flood.RetryAfterSeconds(t0));
+}
+
+// ---------- audit failure aggregation ----------
+{
+    var agg = new AuditFailureAggregator();
+    var t0 = new DateTimeOffset(2026, 12, 23, 22, 0, 0, TimeSpan.Zero);
+    Check("first failure written",
+        agg.ShouldWrite("auth:x", t0, out int s0) && s0 == 0);
+    Check("repeat folded",
+        !agg.ShouldWrite("auth:x", t0.AddSeconds(1), out _));
+    Check("repeat folded again",
+        !agg.ShouldWrite("auth:x", t0.AddSeconds(2), out _));
+    Check("different key written",
+        agg.ShouldWrite("auth:y", t0.AddSeconds(2), out _));
+    Check("after window written with suppressed count",
+        agg.ShouldWrite("auth:x", t0.AddSeconds(61), out int s1) && s1 == 2);
+}
+
+// ---------- settings normalization ----------
+{
+    var settings = new AppSettings
+    {
+        Zoom = double.NaN,
+        InterfaceFontSize = 99,
+        Width = 10,
+        Height = 99999,
+        LastUrl = "https://evil.example/phish",
+        DownloadFolder = "//attacker/share"
+    };
+    settings.Normalize();
+    Eq("NaN zoom reset", AppSettings.DefaultZoom, settings.Zoom);
+    Eq("font size clamped", AppSettings.MaxInterfaceFontSize,
+        settings.InterfaceFontSize);
+    Eq("width clamped", 560, settings.Width);
+    Eq("height clamped", 10000, settings.Height);
+    Check("non-muse last URL dropped", settings.LastUrl is null);
+    Check("UNC download folder dropped", settings.DownloadFolder is null);
+    var good = new AppSettings
+    {
+        LastUrl = "https://muse.ai/chat/abc",
+        DownloadFolder = @"D:\Downloads"
+    };
+    good.Normalize();
+    Eq("muse URL kept", "https://muse.ai/chat/abc", good.LastUrl);
+    Eq("local download folder kept", @"D:\Downloads", good.DownloadFolder);
+
+    var current = new AppSettings();
+    var imported = new AppSettings
+    {
+        StartWithWindows = true,
+        ReduceConfirmations = false
+    };
+    var changes = current.DescribeChanges(imported);
+    Check("import summary names start-with-Windows",
+        changes.Any(c => c.Contains("Start with Windows")));
+    Check("import summary names reduce-confirmations",
+        changes.Any(c => c.Contains("Reduce confirmations")));
+    Eq("identical settings summarize as no changes", 0,
+        current.DescribeChanges(new AppSettings()).Count);
+}
+
+// ---------- Allow button contrast (WCAG AA >= 4.5:1) ----------
+{
+    double top = AllowButtonColors.ContrastWithWhite(AllowButtonColors.Top);
+    double bottom = AllowButtonColors.ContrastWithWhite(AllowButtonColors.Bottom);
+    var hoverTop = (AllowButtonColors.Top.R + AllowButtonColors.HoverShift,
+                    AllowButtonColors.Top.G + AllowButtonColors.HoverShift,
+                    AllowButtonColors.Top.B + AllowButtonColors.HoverShift);
+    var hoverBottom = (AllowButtonColors.Bottom.R + AllowButtonColors.HoverShift,
+                       AllowButtonColors.Bottom.G + AllowButtonColors.HoverShift,
+                       AllowButtonColors.Bottom.B + AllowButtonColors.HoverShift);
+    double hoverTopCr = AllowButtonColors.ContrastWithWhite(hoverTop);
+    double hoverBottomCr = AllowButtonColors.ContrastWithWhite(hoverBottom);
+    Console.WriteLine($"Allow contrast: top {top:F2}, bottom {bottom:F2}, " +
+                      $"hover top {hoverTopCr:F2}, hover bottom {hoverBottomCr:F2}");
+    Check("allow top >= 4.5", top >= 4.5);
+    Check("allow bottom >= 4.5", bottom >= 4.5);
+    Check("allow hover top >= 4.5", hoverTopCr >= 4.5);
+    Check("allow hover bottom >= 4.5", hoverBottomCr >= 4.5);
+}
+
+
+// ---------- URL classifier (the about:blank fix) ----------
+{
+    Eq("muse internal", UrlKind.Internal, UrlClassifier.Classify("https://muse.ai/chat"));
+    Eq("muse subdomain internal", UrlKind.Internal, UrlClassifier.Classify("https://app.muse.ai/x"));
+    Eq("fakemuse external", UrlKind.ExternalWeb, UrlClassifier.Classify("https://fakemuse.ai/x"));
+    Eq("muse.evil external", UrlKind.ExternalWeb, UrlClassifier.Classify("https://muse.ai.evil.example/x"));
+    Eq("http muse external", UrlKind.ExternalWeb, UrlClassifier.Classify("http://muse.ai/x"));
+    Eq("about blank child", UrlKind.ChildWindow, UrlClassifier.Classify("about:blank"));
+    Eq("blob child", UrlKind.ChildWindow, UrlClassifier.Classify("blob:https://muse.ai/abc"));
+    Eq("data child", UrlKind.ChildWindow, UrlClassifier.Classify("data:text/html,hi"));
+    Eq("mailto allowed", UrlKind.ExternalSchemeAllowed, UrlClassifier.Classify("mailto:a@b.example"));
+    Eq("tel allowed", UrlKind.ExternalSchemeAllowed, UrlClassifier.Classify("tel:+97312345678"));
+    Eq("steam confirm", UrlKind.ExternalSchemeConfirm, UrlClassifier.Classify("steam://run/123"));
+    Eq("javascript blocked", UrlKind.Blocked, UrlClassifier.Classify("javascript:alert(1)"));
+    Eq("file blocked", UrlKind.Blocked, UrlClassifier.Classify("file:///C:/Windows/win.ini"));
+    Eq("empty blocked", UrlKind.Blocked, UrlClassifier.Classify(""));
+    Eq("garbage blocked", UrlKind.Blocked, UrlClassifier.Classify("not a url"));
+    Check("trusted source muse", UrlClassifier.IsTrustedMessageSource("https://muse.ai/chat"));
+    Check("untrusted source fake", !UrlClassifier.IsTrustedMessageSource("https://fakemuse.ai/"));
+    Check("untrusted source blank", !UrlClassifier.IsTrustedMessageSource("about:blank"));
+}
+
+// ---------- permission policy ----------
+{
+    Eq("mic from muse asks", PermissionDecision.Ask,
+        PermissionPolicy.Decide("Microphone", "https://muse.ai/chat"));
+    Eq("camera from muse asks", PermissionDecision.Ask,
+        PermissionPolicy.Decide("Camera", "https://muse.ai/chat"));
+    Eq("geo from muse denied", PermissionDecision.Deny,
+        PermissionPolicy.Decide("Geolocation", "https://muse.ai/chat"));
+    Eq("mic from evil denied", PermissionDecision.Deny,
+        PermissionPolicy.Decide("Microphone", "https://evil.example/"));
+}
+
+// ---------- process failure recovery ----------
+{
+    Eq("renderer reloads once", ProcessRecovery.ReloadOnce,
+        ProcessFailurePolicy.Decide("RenderProcessExited", false));
+    Eq("renderer second death recreates", ProcessRecovery.Recreate,
+        ProcessFailurePolicy.Decide("RenderProcessExited", true));
+    Eq("unresponsive waits", ProcessRecovery.Wait,
+        ProcessFailurePolicy.Decide("RenderProcessUnresponsive", false));
+    Eq("browser recreates", ProcessRecovery.Recreate,
+        ProcessFailurePolicy.Decide("BrowserProcessExited", false));
+    Eq("gpu ignored", ProcessRecovery.Ignore,
+        ProcessFailurePolicy.Decide("GpuProcessExited", false));
+}
+
+// ---------- window placement ----------
+{
+    var areas = new List<RectI> { new(0, 0, 1920, 1040), new(1920, 0, 1920, 1040) };
+    Eq("visible untouched", (100, 100),
+        WindowPlacement.EnsureOnScreen(100, 100, 1280, 800, areas));
+    Eq("second monitor untouched", (2000, 50),
+        WindowPlacement.EnsureOnScreen(2000, 50, 1280, 800, areas));
+    var moved = WindowPlacement.EnsureOnScreen(9000, 9000, 1280, 800, areas);
+    Check("off-screen pulled back", moved.X >= 0 && moved.X < 1920 && moved.Y >= 0);
+    var below = WindowPlacement.EnsureOnScreen(100, 5000, 1280, 800, areas);
+    Check("below-screen pulled back", below.Y < 1040);
+}
+
+// ---------- 4.0.11: risk classification (launch/write/open) ----------
+{
+    Eq("plain launch is session action", ConfirmKind.SessionAction,
+        RiskClassifier.ClassifyLaunch(@"C:\Apps\notes.exe", false));
+    Eq("launch with args is execution", ConfirmKind.Execution,
+        RiskClassifier.ClassifyLaunch(@"C:\Apps\notes.exe", true));
+    foreach (string prog in new[]
+             { "powershell", "powershell.exe", @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+               "cmd.exe", "python", "pythonw.exe", "node.exe", "wscript.exe",
+               "rundll32.exe", "mshta.exe", "pwsh", "bash.exe", "wsl.exe" })
+        Eq($"interpreter {prog} is execution", ConfirmKind.Execution,
+            RiskClassifier.ClassifyLaunch(prog, false));
+    Eq("trailing-dot interpreter still execution", ConfirmKind.Execution,
+        RiskClassifier.ClassifyLaunch("powershell.exe.", false));
+    Eq("stem strips path/ext/dots", "powershell",
+        RiskClassifier.ProgramStem(@"C:\x\PowerShell.exe. "));
+
+    Eq("plain new file session action", ConfirmKind.SessionAction,
+        RiskClassifier.ClassifyWrite(@"C:\Users\f\notes.txt", false));
+    Eq("overwrite always", ConfirmKind.Always,
+        RiskClassifier.ClassifyWrite(@"C:\Users\f\notes.txt", true));
+    foreach (string p in new[]
+             { @"C:\Users\f\evil.exe", @"C:\Users\f\evil.ps1", @"C:\Users\f\evil.lnk",
+               @"C:\Users\f\evil.hta", @"C:\Users\f\evil.reg", @"C:\Users\f\evil.url",
+               @"C:\Users\f\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\x.txt",
+               @"C:\Users\f\AppData\Local\Mem\settings.json",
+               @"C:\Users\f\AppData\Local\Mem\WebView2\EBWebView\Default\Cookies",
+               @"C:\Windows\System32\evil.txt" })
+        Eq($"sensitive write always: {p}", ConfirmKind.Always,
+            RiskClassifier.ClassifyWrite(p, false));
+
+    Eq("open txt session action", ConfirmKind.SessionAction,
+        RiskClassifier.ClassifyOpen(@"C:\x\a.txt"));
+    Eq("open html always", ConfirmKind.Always,
+        RiskClassifier.ClassifyOpen(@"C:\x\a.html"));
+    Eq("open svg always", ConfirmKind.Always,
+        RiskClassifier.ClassifyOpen(@"C:\x\a.svg"));
+}
+
+// ---------- 4.0.11: path hardening ----------
+{
+    Check("trailing dot segment rejected",
+        PathValidation.TryValidate(@"C:\x\evil.exe.", out _) is null);
+    Check("trailing space segment rejected",
+        PathValidation.TryValidate(@"C:\x\evil.exe ", out _) is null);
+    Check("trailing dot folder rejected",
+        PathValidation.TryValidate(@"C:\folder.\file.txt", out _) is null);
+    foreach (string name in new[] { "CON", "con.txt", "NUL", "aux.log", "COM1", "lpt9.txt", "PRN" })
+        Check($"reserved {name} rejected",
+            PathValidation.TryValidate($@"C:\x\{name}", out _) is null);
+    Check("CONSOLE allowed",
+        PathValidation.TryValidate(@"C:\x\console.txt", out _) is not null);
+    Check("forbidden chars rejected",
+        PathValidation.TryValidate(@"C:\x\a<b.txt", out _) is null &&
+        PathValidation.TryValidate(@"C:\x\a|b.txt", out _) is null &&
+        PathValidation.TryValidate("C:\\x\\a\tb.txt", out _) is null);
+    foreach (string ext in new[]
+             { "hta", "cpl", "msc", "wsf", "wsh", "reg", "inf", "url",
+               "scf", "msp", "psm1", "vbe", "jse", "msix" })
+        Check($"open refuses .{ext}",
+            PathValidation.HasExecutableExtension($@"C:\x\file.{ext}"));
+    Check("effective ext strips trailing dot",
+        PathValidation.HasExecutableExtension(@"C:\x\evil.exe.") &&
+        PathValidation.HasExecutableExtension(@"C:\x\evil.exe "));
+    Eq("effective extension", ".exe",
+        PathValidation.EffectiveExtension(@"C:\x\evil.EXE."));
+}
+
+// ---------- 4.0.11: strict HTTP head + origin/host ----------
+{
+    Check("duplicate Authorization rejected",
+        HttpRequestParser.ParseHead(
+            "GET /info HTTP/1.1\r\nHost: 100.1.2.3:8765\r\n" +
+            "Authorization: Bearer a\r\nAuthorization: Bearer b") is null);
+    Check("duplicate Content-Length rejected",
+        HttpRequestParser.ParseHead(
+            "POST /pair HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2") is null);
+    Check("duplicate Host rejected",
+        HttpRequestParser.ParseHead(
+            "GET /health HTTP/1.1\r\nHost: a\r\nHost: b") is null);
+    Check("malformed header line rejected",
+        HttpRequestParser.ParseHead(
+            "GET /health HTTP/1.1\r\nGarbageLine") is null);
+    Check("space in header name rejected",
+        HttpRequestParser.ParseHead(
+            "GET /health HTTP/1.1\r\nBad Name: x") is null);
+    Check("obs-fold rejected",
+        HttpRequestParser.ParseHead(
+            "GET /health HTTP/1.1\r\nHost: a\r\n folded") is null);
+
+    var clean = new Dictionary<string, string> { ["Host"] = "100.1.2.3:8765" };
+    Check("no browser origin clean", !OriginHostGuard.HasBrowserOrigin(clean));
+    Check("origin detected", OriginHostGuard.HasBrowserOrigin(
+        new Dictionary<string, string> { ["Origin"] = "https://evil.example" }));
+    Check("referer detected", OriginHostGuard.HasBrowserOrigin(
+        new Dictionary<string, string> { ["Referer"] = "https://evil.example/" }));
+    Check("host ip:port allowed",
+        OriginHostGuard.IsHostAllowed(clean, "100.1.2.3", 8765));
+    Check("host ip only allowed", OriginHostGuard.IsHostAllowed(
+        new Dictionary<string, string> { ["Host"] = "100.1.2.3" },
+        "100.1.2.3", 8765));
+    Check("host wrong ip refused", !OriginHostGuard.IsHostAllowed(
+        new Dictionary<string, string> { ["Host"] = "100.9.9.9:8765" },
+        "100.1.2.3", 8765));
+    Check("host name refused (rebinding)", !OriginHostGuard.IsHostAllowed(
+        new Dictionary<string, string> { ["Host"] = "evil.example:8765" },
+        "100.1.2.3", 8765));
+    Check("host missing refused", !OriginHostGuard.IsHostAllowed(
+        new Dictionary<string, string>(), "100.1.2.3", 8765));
+    Check("host wrong port refused", !OriginHostGuard.IsHostAllowed(
+        new Dictionary<string, string> { ["Host"] = "100.1.2.3:9999" },
+        "100.1.2.3", 8765));
+}
+
+// ---------- 4.0.11: privacy rate limit + idle ----------
+{
+    var limiter = new SlidingWindowLimiter(3, TimeSpan.FromMinutes(1));
+    var t0 = new DateTimeOffset(2026, 12, 24, 12, 0, 0, TimeSpan.Zero);
+    Check("limiter allows budget",
+        limiter.TryAcquire(t0, out _) &&
+        limiter.TryAcquire(t0.AddSeconds(1), out _) &&
+        limiter.TryAcquire(t0.AddSeconds(2), out _));
+    Check("limiter refuses over budget with retry",
+        !limiter.TryAcquire(t0.AddSeconds(3), out int retry) && retry > 0);
+    Check("limiter window slides",
+        limiter.TryAcquire(t0.AddSeconds(61), out _));
+    limiter.Reset();
+    Check("limiter reset", limiter.TryAcquire(t0, out _));
+
+    Check("idle under threshold ok",
+        !IdlePolicy.IsIdleTooLong(t0, t0.AddMinutes(29)));
+    Check("idle at threshold stops",
+        IdlePolicy.IsIdleTooLong(t0, t0.AddMinutes(30)));
+}
+
+
+// ---------- 4.0.12: signal cursor policy + PS script file ----------
+{
+    Check("cursor actions parse",
+        CursorPolicy.TryParse("show", out var a1) && a1 == CursorAction.Show &&
+        CursorPolicy.TryParse("MOVE", out var a2) && a2 == CursorAction.Move &&
+        CursorPolicy.TryParse("ripple", out var a3) && a3 == CursorAction.Ripple &&
+        CursorPolicy.TryParse("hide", out var a4) && a4 == CursorAction.Hide);
+    Check("cursor click/type do not exist",
+        !CursorPolicy.TryParse("click", out _) &&
+        !CursorPolicy.TryParse("type", out _) &&
+        !CursorPolicy.TryParse("", out _) &&
+        !CursorPolicy.TryParse(null, out _));
+    Check("only move needs a point",
+        CursorPolicy.NeedsPoint(CursorAction.Move) &&
+        !CursorPolicy.NeedsPoint(CursorAction.Show) &&
+        !CursorPolicy.NeedsPoint(CursorAction.Hide) &&
+        !CursorPolicy.NeedsPoint(CursorAction.Ripple));
+    var desk = new RectI(0, 13, 3840, 1080);
+    Check("point inside virtual desktop allowed",
+        CursorPolicy.IsPointAllowed(0, 13, desk) &&
+        CursorPolicy.IsPointAllowed(3839, 1092, desk) &&
+        CursorPolicy.IsPointAllowed(1920, 500, desk));
+    Check("point outside refused",
+        !CursorPolicy.IsPointAllowed(-1, 500, desk) &&
+        !CursorPolicy.IsPointAllowed(3840, 500, desk) &&
+        !CursorPolicy.IsPointAllowed(100, 12, desk) &&
+        !CursorPolicy.IsPointAllowed(100, 1093, desk) &&
+        !CursorPolicy.IsPointAllowed(0, 0, new RectI(0, 0, 0, 0)));
+
+    // Regression (4.0.13 gray border, fadhel's photo 24 Dec 2026):
+    // glow/ripple must fade to alpha 0 before every bitmap edge,
+    // i.e. tip inset and remaining size exceed every drawn radius.
+    Check("cursor edges fully transparent",
+        CursorGeometry.EdgesFullyTransparent &&
+        CursorGeometry.TipInset > CursorGeometry.GlowRadius &&
+        CursorGeometry.TipInset > CursorGeometry.RippleMaxRadius &&
+        CursorGeometry.BaseSize - CursorGeometry.TipInset >
+            CursorGeometry.ArrowExtent);
+
+    // Regression: the script file must be readable by a second
+    // process immediately after Write returns (it is closed, not
+    // held DeleteOnClose).
+    string dir = Path.Combine(Path.GetTempPath(),
+        "mem-test-" + Guid.NewGuid().ToString("N"));
+    string scriptPath = TempScriptFile.Write(dir, "Write-Output hello");
+    try
+    {
+        Check("script file exists with .ps1 name",
+            File.Exists(scriptPath) && scriptPath.EndsWith(".ps1"));
+        using var reader = new FileStream(scriptPath, FileMode.Open,
+            FileAccess.Read, FileShare.Read);
+        using var text = new StreamReader(reader);
+        Check("script readable by second opener",
+            text.ReadToEnd().Contains("Write-Output hello"));
+    }
+    finally
+    {
+        TempScriptFile.DeleteQuietly(scriptPath);
+        Check("script deleted after run", !File.Exists(scriptPath));
+        try { Directory.Delete(dir); } catch { }
+    }
+    TempScriptFile.DeleteQuietly(null); // must not throw
+    Check("delete null is safe", true);
+}
+
+Console.WriteLine($"\n{passed} passed, {failed} failed");
+return failed == 0 ? 0 : 1;

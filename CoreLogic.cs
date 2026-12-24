@@ -1,0 +1,773 @@
+namespace Mem;
+
+/// <summary>
+/// Pure, UI-free logic shared by the bridge, settings, and dialogs.
+/// Kept free of WinForms so Mem.Tests can exercise it on any OS:
+/// confirmation-exemption separation, Windows path validation,
+/// session timing, HTTP request-head parsing, pairing/audit rate
+/// limits, and the Allow-button contrast colours.
+/// </summary>
+
+internal enum ConfirmKind
+{
+    /// <summary>PowerShell / program execution. Its exemption means
+    /// broad control for the rest of the session and is granted ONLY
+    /// by approving an execution request.</summary>
+    Execution,
+    /// <summary>Open / launch / write-new-file. Approving one of these
+    /// never grants the execution exemption.</summary>
+    SessionAction,
+    /// <summary>Delete / trash / move / overwrite / close / kill:
+    /// always asked, never exempt.</summary>
+    Always
+}
+
+/// <summary>
+/// Session confirmation exemptions, deliberately split: the execution
+/// exemption and the session-action exemption are independent flags.
+/// Approving an open/launch/write can never unlock PowerShell, and
+/// approving execution does not silently cover session actions either.
+/// </summary>
+internal sealed class SessionExemptions
+{
+    public bool ExecutionApproved { get; private set; }
+    public bool SessionActionApproved { get; private set; }
+
+    public bool IsExempt(ConfirmKind kind, bool reduceConfirmations)
+    {
+        if (!reduceConfirmations) return false;
+        return kind switch
+        {
+            ConfirmKind.Execution => ExecutionApproved,
+            ConfirmKind.SessionAction => SessionActionApproved,
+            _ => false
+        };
+    }
+
+    public void Grant(ConfirmKind kind, bool reduceConfirmations)
+    {
+        if (!reduceConfirmations) return;
+        switch (kind)
+        {
+            case ConfirmKind.Execution:
+                ExecutionApproved = true;
+                break;
+            case ConfirmKind.SessionAction:
+                SessionActionApproved = true;
+                break;
+            case ConfirmKind.Always:
+                break; // never exempt, never grants anything
+        }
+    }
+
+    public void Reset()
+    {
+        ExecutionApproved = false;
+        SessionActionApproved = false;
+    }
+}
+
+internal static class SessionTiming
+{
+    public static bool IsExpired(DateTimeOffset now, DateTimeOffset expiresAt) =>
+        now >= expiresAt;
+
+    public static TimeSpan Remaining(DateTimeOffset now, DateTimeOffset expiresAt)
+    {
+        var left = expiresAt - now;
+        return left > TimeSpan.Zero ? left : TimeSpan.Zero;
+    }
+
+    /// <summary>Extend by 15 minutes, capped at 60 minutes remaining.
+    /// Null when already expired or already at the cap.</summary>
+    public static DateTimeOffset? Extend(DateTimeOffset now, DateTimeOffset expiresAt)
+    {
+        if (now >= expiresAt) return null;
+        var cap = now.AddMinutes(60);
+        var extended = expiresAt.AddMinutes(15);
+        if (extended > cap) extended = cap;
+        return extended <= expiresAt ? null : extended;
+    }
+}
+
+/// <summary>
+/// Windows path validation with Windows semantics on every OS (so the
+/// tests mean the same thing on Linux): absolute drive paths only,
+/// UNC/device paths rejected with ANY separator direction or mixture
+/// (//host/share, \\host\share, /\host\share all normalize to UNC in
+/// Windows), alternate data streams rejected, "." and ".." resolved
+/// lexically after validation.
+/// </summary>
+internal static class PathValidation
+{
+    private static bool IsSeparator(char c) => c is '\\' or '/';
+
+    public static bool IsFullyQualifiedWindowsPath(string? raw) =>
+        raw is { Length: >= 3 } &&
+        char.IsAsciiLetter(raw[0]) && raw[1] == ':' && IsSeparator(raw[2]);
+
+    /// <summary>Returns the normalized path, or null with an error message.</summary>
+    public static string? TryValidate(string? raw, out string error)
+    {
+        error = "";
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            error = "Missing \"path\".";
+            return null;
+        }
+        // Two leading separators in any direction/mixture is UNC or a
+        // device path once Windows normalizes it — reject before any
+        // normalization can turn it into a network path (SMB auth leak).
+        if (raw.Length >= 2 && IsSeparator(raw[0]) && IsSeparator(raw[1]))
+        {
+            string rest = raw[2..];
+            error = rest.StartsWith(".", StringComparison.Ordinal) ||
+                    rest.StartsWith("?", StringComparison.Ordinal)
+                ? "Device paths are not allowed."
+                : "Network (UNC) paths are not allowed.";
+            return null;
+        }
+        if (!IsFullyQualifiedWindowsPath(raw))
+        {
+            error = "Path must be absolute (fully qualified).";
+            return null;
+        }
+        // Reject alternate data streams ("C:\file.txt:stream"): any
+        // colon after the drive colon.
+        if (raw.AsSpan(2).Contains(':'))
+        {
+            error = "Alternate data streams are not allowed.";
+            return null;
+        }
+        // Lexical normalization: unify separators, drop "." and empty
+        // segments, resolve ".." without ever escaping the drive root.
+        // Every real segment is also checked against Windows name
+        // rules the lexical form could hide behind: trailing dots or
+        // spaces (Windows strips them, so "evil.exe." IS "evil.exe"),
+        // reserved device names (CON, NUL, COM1... with any
+        // extension), and characters Windows forbids in names.
+        string drive = char.ToUpperInvariant(raw[0]) + ":";
+        var segments = new List<string>();
+        foreach (string segment in raw[2..].Split(
+                     new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (segment == ".") continue;
+            if (segment == "..")
+            {
+                if (segments.Count > 0) segments.RemoveAt(segments.Count - 1);
+                continue;
+            }
+            if (segment.EndsWith('.') || segment.EndsWith(' '))
+            {
+                error = "Path segments must not end with a dot or space.";
+                return null;
+            }
+            if (segment.Any(c => c < ' ' || c is '<' or '>' or '"' or '|' or '?' or '*'))
+            {
+                error = "Path contains characters Windows forbids in names.";
+                return null;
+            }
+            string stem = segment.Split('.')[0].ToUpperInvariant();
+            if (ReservedNames.Contains(stem))
+            {
+                error = "Reserved Windows device names are not allowed.";
+                return null;
+            }
+            segments.Add(segment);
+        }
+        return segments.Count == 0
+            ? drive + "\\"
+            : drive + "\\" + string.Join("\\", segments);
+    }
+
+    public static bool IsDriveRoot(string path) =>
+        path.Length == 3 && path[1] == ':' && IsSeparator(path[2]);
+
+    private static readonly HashSet<string> ReservedNames = new()
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "COM\u00B9", "COM\u00B2", "COM\u00B3", "LPT\u00B9", "LPT\u00B2", "LPT\u00B3"
+    };
+
+    private static readonly string[] ExecutableExtensions =
+    {
+        ".exe", ".bat", ".cmd", ".ps1", ".psm1", ".lnk", ".msi", ".msp",
+        ".com", ".scr", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+        ".ws", ".hta", ".cpl", ".msc", ".reg", ".inf", ".url", ".scf",
+        ".jar", ".msix", ".appx", ".application", ".gadget", ".xbap",
+        ".xap", ".msh", ".pif", ".csh"
+    };
+
+    /// <summary>The extension Windows would actually use: trailing
+    /// dots/spaces are stripped by Windows, so "evil.exe." and
+    /// "evil.exe " both mean ".exe". Lowercase, with the dot, or "".</summary>
+    public static string EffectiveExtension(string path)
+    {
+        string trimmed = path.TrimEnd('.', ' ');
+        int dot = trimmed.LastIndexOf('.');
+        int sep = Math.Max(trimmed.LastIndexOf('\\'), trimmed.LastIndexOf('/'));
+        return dot < 0 || dot < sep ? "" : trimmed[dot..].ToLowerInvariant();
+    }
+
+    /// <summary>Extensions /files/open must refuse: opening them with
+    /// the shell handler would execute code, bypassing /exec rules.</summary>
+    public static bool HasExecutableExtension(string path) =>
+        ExecutableExtensions.Contains(EffectiveExtension(path));
+}
+
+/// <summary>Parsed HTTP request head (request line + headers).</summary>
+internal sealed record RequestHead(
+    string Method,
+    string Path,
+    Dictionary<string, string> Headers,
+    int ContentLength,
+    bool Chunked,
+    bool ExpectContinue);
+
+internal static class HttpRequestParser
+{
+    /// <summary>
+    /// Parses the header block (without the blank-line terminator).
+    /// Returns null for a malformed request line or Content-Length.
+    /// Body-size policy stays with the caller.
+    /// </summary>
+    public static RequestHead? ParseHead(string headerText)
+    {
+        string[] lines = headerText.Split("\r\n",
+            StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length == 0) return null;
+        string[] first = lines[0].Split(' ');
+        if (first.Length != 3 ||
+            !first[2].StartsWith("HTTP/", StringComparison.Ordinal))
+            return null;
+        string method = first[0].ToUpperInvariant();
+        string path = first[1].Split('?')[0];
+
+        var headers = new Dictionary<string, string>(
+            StringComparer.OrdinalIgnoreCase);
+        foreach (string line in lines.Skip(1))
+        {
+            // Strict head parsing: a malformed line, an obs-fold
+            // continuation, whitespace inside a header name, or ANY
+            // duplicated header (Authorization, Content-Length, Host,
+            // Origin...) rejects the whole request. "Last one wins"
+            // is how smuggled second values slip past a check that
+            // read the first.
+            if (line.Length == 0 || line[0] is ' ' or '\t') return null;
+            int colon = line.IndexOf(':');
+            if (colon <= 0) return null;
+            string name = line[..colon];
+            if (name.Any(c => !(char.IsAsciiLetterOrDigit(c) || c == '-')))
+                return null;
+            if (!headers.TryAdd(name, line[(colon + 1)..].Trim()))
+                return null;
+        }
+
+        bool chunked = headers.TryGetValue("Transfer-Encoding", out var te) &&
+            te.Contains("chunked", StringComparison.OrdinalIgnoreCase);
+        bool expectContinue = headers.TryGetValue("Expect", out var expect) &&
+            expect.Contains("100-continue", StringComparison.OrdinalIgnoreCase);
+
+        int contentLength = 0;
+        if (headers.TryGetValue("Content-Length", out var cl) &&
+            (!int.TryParse(cl, out contentLength) || contentLength < 0))
+            return null;
+
+        return new RequestHead(method, path, headers, contentLength,
+            chunked, expectContinue);
+    }
+}
+
+/// <summary>
+/// Rate limit for pairing dialogs so a device on the tailnet cannot
+/// flood the owner with approval prompts: at most
+/// <see cref="MaxPrompts"/> dialogs per window, and a cooldown after
+/// each denial/timeout. Pure: the caller supplies the clock.
+/// </summary>
+internal sealed class PairingRateLimiter
+{
+    public const int MaxPrompts = 5;
+    public static readonly TimeSpan Window = TimeSpan.FromMinutes(10);
+    public static readonly TimeSpan DenialCooldown = TimeSpan.FromSeconds(30);
+
+    private readonly List<DateTimeOffset> _prompts = new();
+    private DateTimeOffset _cooldownUntil = DateTimeOffset.MinValue;
+
+    /// <summary>Seconds to wait before another dialog, or 0 if allowed now.
+    /// Does not record the attempt; call <see cref="RecordPrompt"/> when
+    /// a dialog is actually shown.</summary>
+    public int RetryAfterSeconds(DateTimeOffset now)
+    {
+        _prompts.RemoveAll(t => now - t >= Window);
+        int wait = 0;
+        if (now < _cooldownUntil)
+            wait = Math.Max(wait,
+                (int)Math.Ceiling((_cooldownUntil - now).TotalSeconds));
+        if (_prompts.Count >= MaxPrompts)
+        {
+            var oldest = _prompts.Min();
+            wait = Math.Max(wait,
+                (int)Math.Ceiling((oldest + Window - now).TotalSeconds));
+        }
+        return wait;
+    }
+
+    public void RecordPrompt(DateTimeOffset now) => _prompts.Add(now);
+
+    public void RecordDenial(DateTimeOffset now) =>
+        _cooldownUntil = now + DenialCooldown;
+
+    public void Reset()
+    {
+        _prompts.Clear();
+        _cooldownUntil = DateTimeOffset.MinValue;
+    }
+}
+
+/// <summary>
+/// Aggregates repetitive failure audit entries (auth rejections,
+/// pairing rejections, request errors) so a flood cannot rotate the
+/// audit log and erase evidence: the first occurrence in each window
+/// is written, repeats are counted, and the next written entry for
+/// the same key carries the suppressed count. Nothing is silently
+/// dropped — the count is preserved in the log.
+/// </summary>
+internal sealed class AuditFailureAggregator
+{
+    public static readonly TimeSpan Window = TimeSpan.FromSeconds(60);
+
+    private readonly Dictionary<string, (DateTimeOffset LastWritten, int Suppressed)>
+        _state = new();
+
+    /// <summary>True when this occurrence should be written now;
+    /// <paramref name="suppressed"/> is how many repeats were folded
+    /// into it since the previous written entry for the key.</summary>
+    public bool ShouldWrite(string key, DateTimeOffset now, out int suppressed)
+    {
+        suppressed = 0;
+        if (_state.TryGetValue(key, out var entry) &&
+            now - entry.LastWritten < Window)
+        {
+            _state[key] = (entry.LastWritten, entry.Suppressed + 1);
+            return false;
+        }
+        if (_state.TryGetValue(key, out var previous))
+            suppressed = previous.Suppressed;
+        _state[key] = (now, 0);
+        return true;
+    }
+}
+
+/// <summary>
+/// Risk classification for launch / write / open, so the confirmation
+/// kind matches what the action can actually do. The gap this closes:
+/// launching an interpreter (PowerShell, cmd, Python...) or any
+/// program with arguments was classified as a plain session action,
+/// so one innocent launch approval silently covered command
+/// execution for the rest of the session.
+/// </summary>
+internal static class RiskClassifier
+{
+    private static readonly HashSet<string> Interpreters = new(
+        StringComparer.OrdinalIgnoreCase)
+    {
+        "powershell", "pwsh", "cmd", "conhost", "wt", "bash", "wsl",
+        "python", "pythonw", "py", "node", "deno", "bun", "ruby",
+        "perl", "php", "lua", "wscript", "cscript", "mshta",
+        "rundll32", "regsvr32", "installutil", "msbuild", "forfiles",
+        "pcalua", "java", "javaw", "dotnet", "reg", "regedit", "sc",
+        "schtasks", "at", "net", "netsh", "curl", "certutil",
+        "bitsadmin", "msiexec", "wmic", "vssadmin", "bcdedit"
+    };
+
+    /// <summary>The bare program name Windows would resolve, with
+    /// trailing dots/spaces (which Windows strips) removed and any
+    /// extension dropped: "C:\x\PowerShell.exe." -> "powershell".</summary>
+    public static string ProgramStem(string program)
+    {
+        string name = program.Trim().TrimEnd('.', ' ');
+        int sep = Math.Max(name.LastIndexOf('\\'), name.LastIndexOf('/'));
+        if (sep >= 0) name = name[(sep + 1)..];
+        int dot = name.LastIndexOf('.');
+        if (dot > 0) name = name[..dot];
+        return name.ToLowerInvariant();
+    }
+
+    public static bool IsInterpreter(string program) =>
+        Interpreters.Contains(ProgramStem(program));
+
+    /// <summary>Launching an interpreter, or ANY program with
+    /// arguments, is execution: arguments are where the code hides.
+    /// Only a plain program with no arguments stays a session action.</summary>
+    public static ConfirmKind ClassifyLaunch(string program, bool hasArguments) =>
+        hasArguments || IsInterpreter(program)
+            ? ConfirmKind.Execution
+            : ConfirmKind.SessionAction;
+
+    /// <summary>Writing a new file is a session action only when it
+    /// cannot become persistence or later execution: executable /
+    /// script / shortcut extensions and sensitive destinations
+    /// (Startup, Mem's own data, WebView2 profile, Windows system
+    /// folders) always ask, every time. Overwrite always asks too
+    /// (handled by the caller passing exists: true).</summary>
+    public static ConfirmKind ClassifyWrite(string path, bool exists)
+    {
+        if (exists) return ConfirmKind.Always;
+        if (PathValidation.HasExecutableExtension(path))
+            return ConfirmKind.Always;
+        string p = path.Replace('/', '\\');
+        string[] sensitive =
+        {
+            "\\Start Menu\\Programs\\Startup\\",
+            "\\AppData\\Local\\Mem\\",
+            "\\EBWebView\\",
+            "\\Windows\\System32\\", "\\Windows\\SysWOW64\\",
+            "\\Windows\\Tasks\\", "\\ProgramData\\Microsoft\\Windows\\Start Menu\\"
+        };
+        foreach (string marker in sensitive)
+            if (p.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                return ConfirmKind.Always;
+        if (p.EndsWith("\\Start Menu\\Programs\\Startup",
+                StringComparison.OrdinalIgnoreCase))
+            return ConfirmKind.Always;
+        return ConfirmKind.SessionAction;
+    }
+
+    private static readonly string[] ActiveContentExtensions =
+        { ".html", ".htm", ".xhtml", ".svg", ".xml", ".mht", ".mhtml" };
+
+    /// <summary>Opening active web content runs script in the default
+    /// browser, so it always asks; plain documents stay session
+    /// actions. Executable extensions are refused outright upstream.</summary>
+    public static ConfirmKind ClassifyOpen(string path) =>
+        ActiveContentExtensions.Contains(
+            PathValidation.EffectiveExtension(path))
+            ? ConfirmKind.Always
+            : ConfirmKind.SessionAction;
+}
+
+/// <summary>
+/// Browser-origin defense for the bridge listener. A web page in the
+/// owner's browser must never drive the bridge: browsers attach
+/// Origin/Referer to cross-origin requests, our own clients never
+/// do, and the Host header must name exactly the Tailscale address
+/// and port the listener bound (DNS-rebinding defense).
+/// </summary>
+internal static class OriginHostGuard
+{
+    public static bool HasBrowserOrigin(
+        IReadOnlyDictionary<string, string> headers) =>
+        headers.ContainsKey("Origin") || headers.ContainsKey("Referer");
+
+    public static bool IsHostAllowed(
+        IReadOnlyDictionary<string, string> headers,
+        string listenAddress, int port)
+    {
+        if (!headers.TryGetValue("Host", out string? host) ||
+            string.IsNullOrWhiteSpace(host))
+            return false;
+        host = host.Trim();
+        return host.Equals(listenAddress, StringComparison.OrdinalIgnoreCase) ||
+               host.Equals($"{listenAddress}:{port}",
+                   StringComparison.OrdinalIgnoreCase);
+    }
+}
+
+/// <summary>
+/// Sliding-window rate limit for privacy-sensitive reads (screenshot,
+/// file read/list, processes, info, log): each action type gets its
+/// own budget per minute, refused honestly with a retry delay.
+/// Pure: the caller supplies the clock.
+/// </summary>
+internal sealed class SlidingWindowLimiter
+{
+    private readonly int _max;
+    private readonly TimeSpan _window;
+    private readonly Queue<DateTimeOffset> _hits = new();
+
+    public SlidingWindowLimiter(int max, TimeSpan window)
+    {
+        _max = max;
+        _window = window;
+    }
+
+    public bool TryAcquire(DateTimeOffset now, out int retryAfterSeconds)
+    {
+        while (_hits.Count > 0 && now - _hits.Peek() >= _window)
+            _hits.Dequeue();
+        if (_hits.Count >= _max)
+        {
+            retryAfterSeconds = Math.Max(1,
+                (int)Math.Ceiling((_hits.Peek() + _window - now).TotalSeconds));
+            return false;
+        }
+        _hits.Enqueue(now);
+        retryAfterSeconds = 0;
+        return true;
+    }
+
+    public void Reset() => _hits.Clear();
+}
+
+/// <summary>Idle invalidation: a paired session with no authorized
+/// activity for this long stops itself, like lock and sleep do.</summary>
+internal static class IdlePolicy
+{
+    public static readonly TimeSpan MaxIdle = TimeSpan.FromMinutes(30);
+
+    public static bool IsIdleTooLong(
+        DateTimeOffset lastActivity, DateTimeOffset now) =>
+        now - lastActivity >= MaxIdle;
+}
+
+/// <summary>
+/// Allow-button greens, darkened so white text meets WCAG AA
+/// (≥ 4.5:1) at the top and bottom of the gradient, normally and on
+/// hover (the button lightens by +14 per channel on hover).
+/// </summary>
+internal static class AllowButtonColors
+{
+    public static readonly (int R, int G, int B) Top = (25, 110, 45);
+    public static readonly (int R, int G, int B) Bottom = (15, 81, 50);
+    public const int HoverShift = 14;
+
+    public static double ContrastWithWhite((int R, int G, int B) color)
+    {
+        static double Channel(int value)
+        {
+            double c = value / 255.0;
+            return c <= 0.03928 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+        }
+        double luminance = 0.2126 * Channel(color.R) +
+                           0.7152 * Channel(color.G) +
+                           0.0722 * Channel(color.B);
+        return 1.05 / (luminance + 0.05);
+    }
+}
+
+/// <summary>How Mem treats a URL the page asks to open or navigate to.</summary>
+internal enum UrlKind
+{
+    /// <summary>https on muse.ai or a subdomain: stays inside Mem.</summary>
+    Internal,
+    /// <summary>about:blank / blob: / data: popup shells (sign-in flows
+    /// open about:blank first): a real child window sharing the profile.</summary>
+    ChildWindow,
+    /// <summary>Other http/https: the default browser.</summary>
+    ExternalWeb,
+    /// <summary>mailto:/tel: — harmless hand-off, no confirmation.</summary>
+    ExternalSchemeAllowed,
+    /// <summary>Other app protocols (steam:, etc.): ask first.</summary>
+    ExternalSchemeConfirm,
+    /// <summary>javascript:/file:/vbscript: and anything unparsable.</summary>
+    Blocked
+}
+
+internal static class UrlClassifier
+{
+    public static UrlKind Classify(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return UrlKind.Blocked;
+        string trimmed = url.Trim();
+        if (trimmed.Equals("about:blank", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("about:blank#", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("about:blank?", StringComparison.OrdinalIgnoreCase))
+            return UrlKind.ChildWindow;
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            return UrlKind.Blocked;
+        switch (uri.Scheme.ToLowerInvariant())
+        {
+            case "blob":
+            case "data":
+                return UrlKind.ChildWindow;
+            case "https":
+                // Exact host or true subdomain only: fakemuse.ai and
+                // muse.ai.evil.example are external.
+                return uri.Host.Equals("muse.ai", StringComparison.OrdinalIgnoreCase) ||
+                       uri.Host.EndsWith(".muse.ai", StringComparison.OrdinalIgnoreCase)
+                    ? UrlKind.Internal
+                    : UrlKind.ExternalWeb;
+            case "http":
+                return UrlKind.ExternalWeb;
+            case "mailto":
+            case "tel":
+                return UrlKind.ExternalSchemeAllowed;
+            case "javascript":
+            case "vbscript":
+            case "file":
+            case "about":
+                return UrlKind.Blocked;
+            default:
+                return UrlKind.ExternalSchemeConfirm;
+        }
+    }
+
+    /// <summary>Web messages are honored only from a muse.ai page.</summary>
+    public static bool IsTrustedMessageSource(string? source) =>
+        Classify(source) == UrlKind.Internal;
+}
+
+internal enum PermissionDecision { Deny, Ask }
+
+internal static class PermissionPolicy
+{
+    /// <summary>Explicit WebView2 permission policy: only a muse.ai page
+    /// may even ask, and only for microphone/camera/notifications/
+    /// clipboard-read. Everything else (geolocation, sensors, MIDI,
+    /// file system, autoplay...) is denied without a prompt.</summary>
+    public static PermissionDecision Decide(string? kind, string? source)
+    {
+        if (!UrlClassifier.IsTrustedMessageSource(source))
+            return PermissionDecision.Deny;
+        return kind switch
+        {
+            "Microphone" or "Camera" or "Notifications" or "ClipboardRead"
+                => PermissionDecision.Ask,
+            _ => PermissionDecision.Deny
+        };
+    }
+}
+
+internal enum ProcessRecovery { ReloadOnce, Wait, Recreate, Ignore }
+
+internal static class ProcessFailurePolicy
+{
+    /// <summary>Recovery by WebView2 process-failure kind name:
+    /// renderer death reloads once, unresponsive waits, browser death
+    /// needs a rebuilt view, utility/gpu deaths are not page failures.</summary>
+    public static ProcessRecovery Decide(string? kind, bool reloadAttempted) =>
+        kind switch
+        {
+            "RenderProcessExited" or "FrameRenderProcessExited" =>
+                reloadAttempted ? ProcessRecovery.Recreate : ProcessRecovery.ReloadOnce,
+            "RenderProcessUnresponsive" => ProcessRecovery.Wait,
+            "BrowserProcessExited" => ProcessRecovery.Recreate,
+            _ => ProcessRecovery.Ignore
+        };
+}
+
+/// <summary>Integer rectangle for pure window-placement logic.</summary>
+internal readonly record struct RectI(int X, int Y, int Width, int Height)
+{
+    public int Right => X + Width;
+    public int Bottom => Y + Height;
+}
+
+internal static class WindowPlacement
+{
+    /// <summary>Clamps a window so a usable part stays on a connected
+    /// screen's working area. Already-visible windows are untouched;
+    /// fully off-screen windows move onto the first working area.</summary>
+    public static (int X, int Y) EnsureOnScreen(
+        int x, int y, int width, int height, IReadOnlyList<RectI> areas)
+    {
+        if (areas.Count == 0) return (x, y);
+        foreach (var area in areas)
+        {
+            int visibleW = Math.Min(x + width, area.Right) - Math.Max(x, area.X);
+            int visibleH = Math.Min(y + height, area.Bottom) - Math.Max(y, area.Y);
+            if (visibleW >= 200 && visibleH >= 100)
+            {
+                // Keep it reachable: title bar area inside the screen.
+                int cx = Math.Clamp(x, area.X - width + 200, area.Right - 200);
+                int cy = Math.Clamp(y, area.Y, area.Bottom - 60);
+                return (cx, cy);
+            }
+        }
+        var first = areas[0];
+        return (first.X + Math.Max(0, (first.Width - width) / 2),
+                first.Y + Math.Max(0, (first.Height - height) / 2));
+    }
+}
+
+/// <summary>Signal-only second cursor actions (stage 0). There is
+/// deliberately no click/type action: the overlay can only point.</summary>
+internal enum CursorAction { Show, Hide, Move, Ripple }
+
+/// <summary>Overlay geometry (logical px at 96 DPI). The tip inset
+/// must exceed the largest radius drawn around the tip (glow 34,
+/// ripple up to 36) and the bitmap must extend past every drawn
+/// extent, so alpha reaches 0 before all four edges. In 4.0.13 the
+/// inset was 10 with a 34-radius glow: the glow was clipped at the
+/// top/left edges and showed a straight gray border on fadhel's PC
+/// (photo, 24 Dec 2026).</summary>
+internal static class CursorGeometry
+{
+    public const int BaseSize = 128;
+    public const int TipInset = 42;
+    public const int GlowRadius = 34;
+    public const int RippleMaxRadius = 36;
+    // Farthest drawn point right/below the tip (arrow tail + stroke,
+    // presence dot), logical px.
+    public const int ArrowExtent = 38;
+
+    /// <summary>True when no drawn element can touch any bitmap
+    /// edge, so every edge pixel stays fully transparent.</summary>
+    public static bool EdgesFullyTransparent =>
+        TipInset > GlowRadius &&
+        TipInset > RippleMaxRadius &&
+        BaseSize - TipInset > GlowRadius &&
+        BaseSize - TipInset > RippleMaxRadius &&
+        BaseSize - TipInset > ArrowExtent;
+}
+
+/// <summary>One policy gate for every cursor request: known action,
+/// coordinates inside the virtual desktop, nothing else. Coordinates
+/// are physical pixels in virtual-desktop space.</summary>
+internal static class CursorPolicy
+{
+    public static bool TryParse(string? name, out CursorAction action)
+    {
+        action = default;
+        switch (name?.Trim().ToLowerInvariant())
+        {
+            case "show": action = CursorAction.Show; return true;
+            case "hide": action = CursorAction.Hide; return true;
+            case "move": action = CursorAction.Move; return true;
+            case "ripple": action = CursorAction.Ripple; return true;
+            default: return false;
+        }
+    }
+
+    public static bool NeedsPoint(CursorAction action) =>
+        action is CursorAction.Move;
+
+    public static bool IsPointAllowed(int x, int y, RectI virtualDesktop) =>
+        virtualDesktop.Width > 0 && virtualDesktop.Height > 0 &&
+        x >= virtualDesktop.X && x < virtualDesktop.Right &&
+        y >= virtualDesktop.Y && y < virtualDesktop.Bottom;
+}
+
+/// <summary>Temporary PowerShell script file. The file is written and
+/// CLOSED before powershell.exe starts: holding it open with
+/// DeleteOnClose made PowerShell fail with "being used by another
+/// process" (live bug, 24 Dec 2026), because its reader does not
+/// share delete access. The GUID name inside Mem's own data folder
+/// (user-profile ACLs) plus delete-after-run keeps the window small;
+/// the caller deletes in a finally block.</summary>
+internal static class TempScriptFile
+{
+    public static string Write(string directory, string script)
+    {
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory,
+            $"mem-{Guid.NewGuid():N}.ps1");
+        using (var stream = new FileStream(path, FileMode.CreateNew,
+                   FileAccess.Write, FileShare.None))
+        {
+            byte[] bytes = new System.Text.UTF8Encoding(true)
+                .GetBytes(script);
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush();
+        } // closed here, before any reader opens it
+        return path;
+    }
+
+    public static void DeleteQuietly(string? path)
+    {
+        if (path is null) return;
+        try { File.Delete(path); } catch { }
+    }
+}

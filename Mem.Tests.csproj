@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Unit tests for Mem's pure logic. No test-framework packages:
+       a plain console runner keeps the supply chain at zero extra
+       dependencies and runs anywhere with `dotnet run`.
+       Exit code 0 = all passed. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The exact production sources under test, linked not copied. -->
+    <Compile Include="..\Mem\CoreLogic.cs" Link="CoreLogic.cs" />
+    <Compile Include="..\Mem\AppSettings.cs" Link="AppSettings.cs" />
+  </ItemGroup>
+
+</Project>
