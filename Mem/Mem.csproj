@@ -12,7 +12,7 @@
     <AssemblyName>Mem</AssemblyName>
     <RootNamespace>Mem</RootNamespace>
     <Version>4.0.17</Version>
-    <ApplicationIcon>app.ico</ApplicationIcon>
+    <ApplicationIcon Condition="Exists('app.ico')">app.ico</ApplicationIcon>
     <!-- Single-file self-contained publish; native libraries MUST be embedded
          so WebView2Loader.dll is present at runtime. -->
     <PublishSingleFile>true</PublishSingleFile>
