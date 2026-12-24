@@ -1,21 +1,123 @@
+# Items 22 (architecture rules), 50 (PDB archive + fingerprint),
+# 53 (read-only permissions), 56 (reproducible build settings),
+# 57 (SBOM + provenance as CI steps only).
+#
+# Action pinning (item 53): actions are referenced by major-version
+# tag, NOT by commit SHA, because these files were authored offline
+# and an unverified/invented SHA would be worse than an honest tag.
+# Dependabot (github-actions ecosystem, .github/dependabot.yml)
+# watches them; pinning each action to the SHA Dependabot reports
+# for the current tag is the documented follow-up in
+# docs/branch-protection.md. Do not paste SHAs from memory.
 name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
+# Least privilege by default; jobs that need more say so explicitly.
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-and-test:
-    runs-on: windows-latest
+  architecture:
+    name: Architecture rules (item 22)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Forbidden-dependency rules
+        run: bash .github/scripts/check-architecture.sh
+
+  tests:
+    name: Pure-logic tests (any OS)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
-      - name: Build
-        run: dotnet build Mem/Mem.csproj -c Release
-      - name: Test
+          global-json-file: global.json
+      - name: Run Mem.Tests (unit + integration + property/fuzz)
         run: dotnet run --project Mem.Tests -c Release
+
+  windows-build:
+    name: Windows build, UI smoke, publish + SBOM/provenance
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      # Only for the provenance attestation step below (item 57).
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Run Mem.Tests on Windows too
+        run: dotnet run --project Mem.Tests -c Release
+
+      # Item 56: reproducible-build settings. ContinuousIntegrationBuild
+      # + deterministic paths make two builds of the same commit from
+      # the same SDK comparable; see docs/reproducible-build.md for
+      # what is and is not guaranteed (single-file bundle timestamps).
+      - name: Publish single-file win-x64
+        run: >
+          dotnet publish Mem/Mem.csproj -c Release -r win-x64
+          -p:ContinuousIntegrationBuild=true
+          -p:Deterministic=true
+          -o publish-ci
+
+      # Items 14/15/21: one UI-matrix cell on the clean runner
+      # profile (window screenshot + UIA tree + focus order +
+      # control-off port check). The full DPI/font/contrast matrix
+      # is docs/ui-matrix.md; CI covers the default cell every push.
+      - name: UI matrix smoke (clean profile)
+        shell: pwsh
+        run: >
+          ./Mem.Tests/ui-matrix.ps1 -ExePath ./publish-ci/Mem.exe
+          -Label ci-default -OutDir ./ui-evidence -ExpectCleanProfile
+
+      # Item 50: archive the PDB with the build fingerprint so a
+      # crash dump from any shipped exe can be matched to symbols.
+      - name: Fingerprint build outputs (SHA-256)
+        shell: pwsh
+        run: |
+          Get-FileHash publish-ci/Mem.exe, publish-ci/Mem.pdb -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content publish-ci/SHA256SUMS.txt -Encoding ascii
+          Get-Content publish-ci/SHA256SUMS.txt
+
+      # Item 57: SBOM generated in CI only (CycloneDX tool installed
+      # in the job, never a project dependency).
+      - name: Generate SBOM (CycloneDX, CI only)
+        shell: pwsh
+        run: |
+          dotnet tool install --global CycloneDX
+          dotnet CycloneDX Mem/Mem.csproj -o sbom -fn sbom.json -F Json
+
+      - name: Upload build + PDB + checksums + SBOM + UI evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: mem-ci-${{ github.sha }}
+          path: |
+            publish-ci/Mem.exe
+            publish-ci/Mem.pdb
+            publish-ci/SHA256SUMS.txt
+            sbom/sbom.json
+            ui-evidence/
+          if-no-files-found: error
+          retention-days: 90
+
+      # Item 57: build provenance attestation for the exe.
+      # Source-only publication stays the owner's decision: this
+      # attests the CI artifact, it does not create a Release.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: publish-ci/Mem.exe

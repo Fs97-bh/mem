@@ -1,0 +1,19 @@
+# Item 52 (Dependency Review): fail a PR that introduces a
+# dependency with a known high-severity vulnerability.
+# Tag-pinned action; see the SHA note in ci.yml (item 53).
+name: Dependency Review
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high

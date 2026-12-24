@@ -1,0 +1,43 @@
+# Item 52 (CodeQL). Secret scanning and dependency review are
+# separate: secret scanning is a repository setting (checklist in
+# docs/branch-protection.md, it cannot be enabled from a file) and
+# dependency review runs in dependency-review.yml.
+# Actions are tag-pinned, not SHA-pinned: authored offline, see the
+# note at the top of ci.yml (item 53).
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "23 4 * * 1" # weekly, Monday 04:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: CodeQL (C#)
+    runs-on: windows-latest # WinForms/WebView2 build needs Windows
+    permissions:
+      contents: read
+      security-events: write # upload SARIF results
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: csharp
+          build-mode: manual
+      - name: Build
+        run: dotnet build Mem/Mem.csproj -c Release
+      - name: Analyze
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:csharp"
