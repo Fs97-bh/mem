@@ -118,6 +118,6 @@ jobs:
       # Source-only publication stays the owner's decision: this
       # attests the CI artifact, it does not create a Release.
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: publish-ci/Mem.exe
