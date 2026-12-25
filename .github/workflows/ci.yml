@@ -30,7 +30,7 @@ jobs:
     name: Architecture rules (item 22)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Forbidden-dependency rules
         run: bash .github/scripts/check-architecture.sh
 
@@ -38,7 +38,7 @@ jobs:
     name: Pure-logic tests (any OS)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
@@ -54,7 +54,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
