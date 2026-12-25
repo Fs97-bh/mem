@@ -249,6 +249,7 @@ internal static class PenInput
     private const ushort VkReturn = 0x0D;
     private const ushort VkTab = 0x09;
     private const ushort VkControl = 0x11;
+    private const ushort VkShift = 0x10;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct KeybdInput
@@ -286,58 +287,86 @@ internal static class PenInput
     };
 
     /// <summary>Type text as Unicode key events (layout-proof for
-    /// Arabic/English mixing); newline/tab become Enter/Tab.</summary>
+    /// Arabic/English mixing); newline/tab become Enter/Tab.
+    /// Events are batched (128 chars per SendInput call, 4.0.22)
+    /// instead of two syscalls per character — same event stream,
+    /// far fewer calls on long text.</summary>
     public static bool TypeText(string text, out string error)
     {
         error = "";
+        var events = new List<Input>(256);
+        bool Flush()
+        {
+            if (events.Count == 0) return true;
+            bool ok = Send(events.ToArray());
+            events.Clear();
+            return ok;
+        }
         foreach (char c in text)
         {
-            bool ok;
             if (c == '\n')
-                ok = Send(KeyEvent(VkReturn, false),
-                          KeyEvent(VkReturn, true));
+            {
+                events.Add(KeyEvent(VkReturn, false));
+                events.Add(KeyEvent(VkReturn, true));
+            }
             else if (c == '\t')
-                ok = Send(KeyEvent(VkTab, false),
-                          KeyEvent(VkTab, true));
+            {
+                events.Add(KeyEvent(VkTab, false));
+                events.Add(KeyEvent(VkTab, true));
+            }
             else
-                ok = Send(
-                    new Input
+            {
+                events.Add(new Input
+                {
+                    Type = InputKeyboard,
+                    Keyboard = new KeybdInput
                     {
-                        Type = InputKeyboard,
-                        Keyboard = new KeybdInput
-                        {
-                            ScanCode = c,
-                            Flags = KeyEventUnicode
-                        }
-                    },
-                    new Input
+                        ScanCode = c,
+                        Flags = KeyEventUnicode
+                    }
+                });
+                events.Add(new Input
+                {
+                    Type = InputKeyboard,
+                    Keyboard = new KeybdInput
                     {
-                        Type = InputKeyboard,
-                        Keyboard = new KeybdInput
-                        {
-                            ScanCode = c,
-                            Flags = KeyEventUnicode | KeyEventKeyUp
-                        }
-                    });
-            if (!ok)
+                        ScanCode = c,
+                        Flags = KeyEventUnicode | KeyEventKeyUp
+                    }
+                });
+            }
+            if (events.Count >= 256 && !Flush())
             {
                 error = "Keyboard injection failed " +
                         $"(Win32 {Marshal.GetLastWin32Error()}).";
                 return false;
             }
         }
+        if (!Flush())
+        {
+            error = "Keyboard injection failed " +
+                    $"(Win32 {Marshal.GetLastWin32Error()}).";
+            return false;
+        }
         return true;
     }
 
     /// <summary>One allowlisted key (optionally with Ctrl held).</summary>
     public static bool PressKey(
-        ushort virtualKey, bool needsCtrl, out string error)
+        ushort virtualKey, bool needsCtrl, out string error) =>
+        PressKey(virtualKey, needsCtrl, false, out error);
+
+    public static bool PressKey(
+        ushort virtualKey, bool needsCtrl, bool needsShift,
+        out string error)
     {
         error = "";
         var events = new List<Input>();
         if (needsCtrl) events.Add(KeyEvent(VkControl, false));
+        if (needsShift) events.Add(KeyEvent(VkShift, false));
         events.Add(KeyEvent(virtualKey, false));
         events.Add(KeyEvent(virtualKey, true));
+        if (needsShift) events.Add(KeyEvent(VkShift, true));
         if (needsCtrl) events.Add(KeyEvent(VkControl, true));
         if (!Send(events.ToArray()))
         {

@@ -123,7 +123,7 @@ try {
     $missing = @($expected | Where-Object { $treeText -notmatch [regex]::Escape($_) })
     # Note: Extend/Stop exist only while a session runs; report, do
     # not fail, when control is off (the default clean state).
-    $sessionOnly = @("Extend +15 minutes", "Stop control now")
+    $sessionOnly = @("Extend +15 minutes", "Stop control now", "Restart as admin")
     $hardMissing = @($missing | Where-Object { $sessionOnly -notcontains $_ })
 
     # --- Window screenshot, smallest region that proves the cell ---

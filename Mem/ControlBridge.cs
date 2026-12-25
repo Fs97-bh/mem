@@ -71,6 +71,11 @@ internal sealed class ControlBridge : IDisposable
     private readonly SlidingWindowLimiter _uiActionLimiter = new(120, TimeSpan.FromMinutes(1));
     private readonly SemanticUi _semanticUi = new();
     private readonly SlidingWindowLimiter _penLimiter = new(120, TimeSpan.FromMinutes(1));
+    private readonly SlidingWindowLimiter _foregroundLimiter = new(120, TimeSpan.FromMinutes(1));
+    private readonly SemaphoreSlim _foregroundGate = new(1, 1);
+    // Stage-3 enablement, bound to one session id; 0 = disabled.
+    // Reset on every Start/Stop: never stored, never carried over.
+    private int _foregroundEnabledSession;
     private long _lastOwnInputTick;
     private string? _monitorFingerprint;
     private string? _captureMonitorFingerprint;
@@ -226,6 +231,7 @@ internal sealed class ControlBridge : IDisposable
             _pairedSource = null;
             _pairingInProgress = false;
             _exemptions.Reset();
+            _foregroundEnabledSession = 0;
             _warnedTwoMinutes = false;
             _lastActivity = DateTimeOffset.Now;
         }
@@ -239,6 +245,7 @@ internal sealed class ControlBridge : IDisposable
         _uiCaptureLimiter.Reset();
         _uiActionLimiter.Reset();
         _penLimiter.Reset();
+        _foregroundLimiter.Reset();
         _semanticUi.Clear();
         lock (_gate) _lastFailure = null;
         if (!WriteAudit("session_started",
@@ -297,6 +304,7 @@ internal sealed class ControlBridge : IDisposable
             _pairedSource = null;
             _pairingInProgress = false;
             _exemptions.Reset();
+            _foregroundEnabledSession = 0;
             _warnedTwoMinutes = false;
             listener = _listener;
             cts = _cts;
@@ -657,6 +665,37 @@ internal sealed class ControlBridge : IDisposable
                     () => PenActionAsync(req, PenAction.Type)),
                 ("POST", "/cursor/key") => await AuthorizedAsync(req, remote,
                     () => PenActionAsync(req, PenAction.Key)),
+                ("POST", "/cursor/foreground/enable") =>
+                    await AuthorizedAsync(req, remote,
+                        ForegroundEnableAsync),
+                ("POST", "/cursor/foreground/disable") =>
+                    Authorized(req, remote, ForegroundDisable),
+                ("POST", "/cursor/foreground/status") =>
+                    Authorized(req, remote, ForegroundStatus),
+                ("POST", "/cursor/foreground/move") =>
+                    await AuthorizedAsync(req, remote,
+                        () => ForegroundActionAsync(
+                            req, ForegroundAction.Move)),
+                ("POST", "/cursor/foreground/click") =>
+                    await AuthorizedAsync(req, remote,
+                        () => ForegroundActionAsync(
+                            req, ForegroundAction.Click)),
+                ("POST", "/cursor/foreground/drag") =>
+                    await AuthorizedAsync(req, remote,
+                        () => ForegroundActionAsync(
+                            req, ForegroundAction.Drag)),
+                ("POST", "/cursor/foreground/scroll") =>
+                    await AuthorizedAsync(req, remote,
+                        () => ForegroundActionAsync(
+                            req, ForegroundAction.Scroll)),
+                ("POST", "/cursor/foreground/type") =>
+                    await AuthorizedAsync(req, remote,
+                        () => ForegroundActionAsync(
+                            req, ForegroundAction.Type)),
+                ("POST", "/cursor/foreground/key") =>
+                    await AuthorizedAsync(req, remote,
+                        () => ForegroundActionAsync(
+                            req, ForegroundAction.Key)),
                 _ when path is "/health" or "/pair" or "/info" or "/log"
                         or "/screen/screenshot" or "/screen/monitors"
                         or "/exec/powershell" or "/exec/run"
@@ -670,6 +709,15 @@ internal sealed class ControlBridge : IDisposable
                         or "/ui/set-value" or "/ui/select"
                         or "/cursor/click" or "/cursor/type"
                         or "/cursor/key"
+                        or "/cursor/foreground/enable"
+                        or "/cursor/foreground/disable"
+                        or "/cursor/foreground/status"
+                        or "/cursor/foreground/move"
+                        or "/cursor/foreground/click"
+                        or "/cursor/foreground/drag"
+                        or "/cursor/foreground/scroll"
+                        or "/cursor/foreground/type"
+                        or "/cursor/foreground/key"
                     => (405, Error("Method not allowed.")),
                 _ => (404, Error("Not found."))
             };
@@ -1338,7 +1386,7 @@ internal sealed class ControlBridge : IDisposable
         }
         string actionName = action.ToString().ToLowerInvariant();
         ushort virtualKey = 0;
-        bool needsCtrl = false;
+        bool needsCtrl = false, needsShift = false;
         switch (action)
         {
             case PenAction.Click when x is null || y is null:
@@ -1348,11 +1396,15 @@ internal sealed class ControlBridge : IDisposable
                     $"Text must be 1-{PenPolicy.MaxTypeChars} " +
                     "characters without control characters."));
             case PenAction.Key when !PenPolicy.TryParseKey(
-                    keyName, out virtualKey, out needsCtrl):
+                    keyName, out virtualKey, out needsCtrl,
+                    out needsShift):
                 return (400, Error(
                     "Key is not allowlisted. Allowed: enter, " +
                     "escape, tab, backspace, delete, space, arrows, " +
-                    "home, end, pageup, pagedown, ctrl+a/c/v/x/z/y/s/f."));
+                    "home, end, pageup, pagedown, ctrl+a/c/v/x/z/y/s/f/" +
+                    "b/i/u/d/l/k, ctrl+home/end/left/right/backspace/" +
+                    "delete, shift+tab/arrows/home/end, " +
+                    "ctrl+shift+z/left/right/home/end."));
         }
 
         var monitors = DetectMonitors();
@@ -1450,7 +1502,7 @@ internal sealed class ControlBridge : IDisposable
                 PenAction.Type => PenInput.TypeText(
                     text!, out tapError),
                 _ => PenInput.PressKey(
-                    virtualKey, needsCtrl, out tapError)
+                    virtualKey, needsCtrl, needsShift, out tapError)
             };
             execError = tapError;
             return result;
@@ -1474,6 +1526,420 @@ internal sealed class ControlBridge : IDisposable
             ["textLength"] = text?.Length,
             ["key"] = action == PenAction.Key ? keyName : null
         }));
+    }
+
+    // ---------- stage 3: explicit foreground SendInput ----------
+    //
+    // Separation first: stage 1 (semantic UIA) and stage 2
+    // (synthetic pen) never move the owner's mouse or steal focus
+    // and stay the preferred paths. Stage 3 is the explicit last
+    // resort for surfaces that ignore both. Honest limitation:
+    // Windows has one system cursor, so SendInput necessarily
+    // shares it — there is no separate physical cursor to drive.
+    // Mitigations: a separate local enable per session (never
+    // stored, dies with the session), ripple-only intent (the
+    // overlay arrow stays hidden), click/drag/scroll restore the
+    // owner's cursor position, owner input yields/aborts, and the
+    // stage-2 hard blocks (Mem's own window, consent, credential,
+    // password, payment, 2FA) apply unchanged. A foreground click
+    // can focus the clicked window — that is inherent to a real
+    // click and is stated in the enable dialog.
+
+    private bool ForegroundEnabledNow()
+    {
+        lock (_gate)
+            return _active &&
+                ForegroundPolicy.IsEnabled(
+                    _foregroundEnabledSession, _sessionId);
+    }
+
+    private async Task<(int, object)> ForegroundEnableAsync()
+    {
+        if (ForegroundEnabledNow())
+            return (200, Ok(new Dictionary<string, object?>
+            {
+                ["enabled"] = true, ["alreadyEnabled"] = true
+            }));
+        var denied = await ConfirmAsync(
+            "Enable foreground mouse/keyboard?",
+            "The assistant wants to enable stage-3 foreground " +
+            "input for this control session only.\n\n" +
+            "Unlike the semantic and synthetic-pen paths (which " +
+            "never move your mouse), this drives the real system " +
+            "cursor with SendInput: Windows has one cursor, so it " +
+            "is shared, and a click can focus the clicked window. " +
+            "Click, drag and scroll put your cursor back where it " +
+            "was; move leaves it at the target. Your own input " +
+            "makes it yield.\n\n" +
+            "Mem's own window and consent, credential, password, " +
+            "payment and 2FA windows stay hard-blocked. This " +
+            "enable is never stored and ends with the session.",
+            "POST /cursor/foreground/* (move, click, drag, " +
+            "scroll, type, key)",
+            ConfirmKind.Always);
+        if (denied is not null) return denied.Value;
+        int sessionId;
+        lock (_gate) sessionId = _sessionId;
+        if (!WriteAudit("foreground_enabled",
+                ("sessionId", sessionId)))
+            return (500, Error(
+                "The audit log could not be written; foreground " +
+                "mode was not enabled."));
+        lock (_gate)
+        {
+            if (!_active || _sessionId != sessionId)
+                return (403, Error("Control session ended."));
+            _foregroundEnabledSession = sessionId;
+        }
+        return (200, Ok(new Dictionary<string, object?>
+        {
+            ["enabled"] = true, ["alreadyEnabled"] = false
+        }));
+    }
+
+    private (int, object) ForegroundDisable()
+    {
+        bool wasEnabled = ForegroundEnabledNow();
+        lock (_gate) _foregroundEnabledSession = 0;
+        if (!WriteAudit("foreground_disabled",
+                ("wasEnabled", wasEnabled)))
+            return (500, Error("Audit log unavailable."));
+        return (200, Ok(new Dictionary<string, object?>
+        {
+            ["enabled"] = false, ["wasEnabled"] = wasEnabled
+        }));
+    }
+
+    private (int, object) ForegroundStatus() =>
+        (200, Ok(new Dictionary<string, object?>
+        {
+            ["enabled"] = ForegroundEnabledNow()
+        }));
+
+    private async Task<(int, object)> ForegroundActionAsync(
+        Request req, ForegroundAction action)
+    {
+        if (req.Oversized || req.Body.Length > MaxBodyBytes)
+            return (413, Error("Request body too large."));
+        if (!_foregroundLimiter.TryAcquire(
+                DateTimeOffset.Now, out int retry))
+            return (429, Error(
+                $"Too many foreground actions. Try again in {retry} seconds."));
+        if (!ForegroundEnabledNow())
+            return (403, Error(
+                "Foreground mode is not enabled for this session. " +
+                "Enable it explicitly first " +
+                "(POST /cursor/foreground/enable); it needs local " +
+                "approval and is never stored."));
+        int? x = null, y = null, toX = null, toY = null, delta = null;
+        int? deltaX = null, clickCount = null;
+        string? text = null, keyName = null, buttonName = null;
+        bool doubleClick = false;
+        var dragPath = new List<(int X, int Y)>();
+        try
+        {
+            using var doc = JsonDocument.Parse(req.Body);
+            var root = doc.RootElement;
+            int? ReadInt(string name) =>
+                root.TryGetProperty(name, out var v) &&
+                v.ValueKind == JsonValueKind.Number &&
+                v.TryGetInt32(out int n) ? n : null;
+            x = ReadInt("x"); y = ReadInt("y");
+            toX = ReadInt("toX"); toY = ReadInt("toY");
+            delta = ReadInt("delta");
+            deltaX = ReadInt("deltaX");
+            clickCount = ReadInt("count");
+            if (root.TryGetProperty("path", out var pathEl) &&
+                pathEl.ValueKind == JsonValueKind.Array)
+                foreach (var pt in pathEl.EnumerateArray())
+                    if (pt.TryGetProperty("x", out var px) &&
+                        px.TryGetInt32(out int pvx) &&
+                        pt.TryGetProperty("y", out var py) &&
+                        py.TryGetInt32(out int pvy))
+                        dragPath.Add((pvx, pvy));
+            text = root.TryGetProperty("text", out var t)
+                ? t.GetString() : null;
+            keyName = root.TryGetProperty("key", out var k)
+                ? k.GetString() : null;
+            buttonName = root.TryGetProperty("button", out var b)
+                ? b.GetString() : null;
+            doubleClick = root.TryGetProperty("double", out var d) &&
+                d.ValueKind == JsonValueKind.True;
+        }
+        catch
+        {
+            return (400, Error(
+                "Body must be JSON: {\"x\":0,\"y\":0} for move/click/" +
+                "scroll (plus \"button\":\"right\", \"double\":true, " +
+                "\"delta\":120,\"deltaX\":120,\"count\":2), " +
+                "{\"x\":0,\"y\":0,\"toX\":0,\"toY\":0} or " +
+                "{\"path\":[{\"x\":0,\"y\":0},{\"x\":9,\"y\":9}]} " +
+                "for drag, {\"text\":\"...\"} for type, " +
+                "{\"key\":\"enter\"} for key."));
+        }
+        string actionName = action.ToString().ToLowerInvariant();
+        ushort virtualKey = 0;
+        bool needsCtrl = false, needsShift = false,
+            rightButton = false;
+        int clicks = clickCount ?? (doubleClick ? 2 : 1);
+        // Precise drag: path supplies start/end when x/toX absent.
+        if (action == ForegroundAction.Drag && dragPath.Count >= 2)
+        {
+            x ??= dragPath[0].X; y ??= dragPath[0].Y;
+            toX ??= dragPath[^1].X; toY ??= dragPath[^1].Y;
+        }
+        var expandedPath = dragPath.Count >= 2
+            ? ForegroundPolicy.ExpandDragPath(dragPath)
+            : new List<(int X, int Y)>();
+        switch (action)
+        {
+            case ForegroundAction.Move or ForegroundAction.Click
+                    or ForegroundAction.Scroll
+                when x is null || y is null:
+                return (400, Error("Missing \"x\" / \"y\"."));
+            case ForegroundAction.Drag
+                when x is null || y is null ||
+                     toX is null || toY is null:
+                return (400, Error(
+                    "Missing \"x\" / \"y\" / \"toX\" / \"toY\"."));
+            case ForegroundAction.Click
+                when !ForegroundPolicy.TryParseButton(
+                    buttonName, out rightButton):
+                return (400, Error(
+                    "Button must be \"left\" or \"right\"."));
+            case ForegroundAction.Click
+                when !ForegroundPolicy.IsClickCountAllowed(clicks):
+                return (400, Error(
+                    $"Click count must be 1-" +
+                    $"{ForegroundPolicy.MaxClickCount}."));
+            case ForegroundAction.Drag
+                when dragPath.Count > 0 && expandedPath.Count == 0:
+                return (400, Error(
+                    $"Drag path must be 2-" +
+                    $"{ForegroundPolicy.MaxDragWaypoints + 2} points " +
+                    "within the path length bound."));
+            case ForegroundAction.Scroll
+                when !ForegroundPolicy.IsScrollAllowed(
+                         delta ?? 0, deltaX ?? 0):
+                return (400, Error(
+                    $"Scroll delta/deltaX: at least one non-zero, " +
+                    $"each within ±{ForegroundPolicy.MaxScrollDelta}."));
+            case ForegroundAction.Type
+                when !PenPolicy.IsTypeTextAllowed(text):
+                return (400, Error(
+                    $"Text must be 1-{PenPolicy.MaxTypeChars} " +
+                    "characters without control characters."));
+            case ForegroundAction.Key
+                when !PenPolicy.TryParseKey(
+                    keyName, out virtualKey, out needsCtrl,
+                    out needsShift):
+                return (400, Error(
+                    "Key is not allowlisted. Allowed: enter, " +
+                    "escape, tab, backspace, delete, space, arrows, " +
+                    "home, end, pageup, pagedown, ctrl+a/c/v/x/z/y/s/f/" +
+                    "b/i/u/d/l/k, ctrl+home/end/left/right/backspace/" +
+                    "delete, shift+tab/arrows/home/end, " +
+                    "ctrl+shift+z/left/right/home/end."));
+        }
+
+        var monitors = DetectMonitors();
+        int? monitor = null;
+        if (ForegroundPolicy.NeedsPoint(action))
+        {
+            monitor = MonitorLogic.IndexForPoint(
+                monitors, x!.Value, y!.Value);
+            if (monitor is null)
+                return (400, Error(
+                    "Point is not on any detected monitor."));
+            if (ForegroundPolicy.NeedsEndPoint(action) &&
+                MonitorLogic.IndexForPoint(
+                    monitors, toX!.Value, toY!.Value) is null)
+                return (400, Error(
+                    "Drag end point is not on any detected monitor."));
+            if (dragPath.Any(pt => MonitorLogic.IndexForPoint(
+                    monitors, pt.X, pt.Y) is null))
+                return (400, Error(
+                    "A drag waypoint is not on any detected monitor."));
+        }
+
+        // Serialize foreground actions: two drags/clicks must never
+        // interleave on the one shared system cursor.
+        if (!await _foregroundGate.WaitAsync(0))
+            return (409, Error(
+                "Another foreground action is still running."));
+        try
+        {
+            var foreground = PenInput.Foreground();
+            if (foreground is null)
+                return (409, Error("No foreground window."));
+            if (ForegroundPolicy.ClassifyWindow(foreground.Title,
+                    foreground.ProcessName, foreground.IsOwnProcess)
+                == UiDecision.Block)
+            {
+                WriteFailureAudit(
+                    $"foreground_blocked:{actionName}",
+                    "foreground_blocked",
+                    ("action", actionName),
+                    ("process", foreground.ProcessName));
+                return (403, Error(
+                    "Blocked by policy: Mem's own window and " +
+                    "consent, credential, password, payment and " +
+                    "2FA windows are never driven in the " +
+                    "foreground."));
+            }
+            if (ForegroundPolicy.NeedsOcclusion(action) &&
+                !PenPolicy.IsOcclusionClear(
+                    foreground.Root.ToInt64(),
+                    PenInput.RootAtPoint(x!.Value, y!.Value)
+                        .ToInt64()))
+                return (409, Error(
+                    "Point is occluded or belongs to a background " +
+                    "window. Bring the target window forward first."));
+            if (PenPolicy.ShouldYield(PenInput.NowTick(),
+                    PenInput.LastInputTick(), _lastOwnInputTick))
+                return (409, Error(
+                    "Owner input detected just now; yielding. " +
+                    "Re-check the screen before retrying."));
+
+            if (!WriteAudit("foreground_" + actionName,
+                    ("x", x), ("y", y), ("toX", toX), ("toY", toY),
+                    ("monitor", monitor),
+                    ("process", foreground.ProcessName),
+                    ("button", action == ForegroundAction.Click
+                        ? (rightButton ? "right" : "left") : null),
+                    ("double", action == ForegroundAction.Click
+                        ? doubleClick : null),
+                    ("count", action == ForegroundAction.Click
+                        ? clicks : null),
+                    ("waypoints", dragPath.Count > 0
+                        ? dragPath.Count : null),
+                    ("delta", delta), ("deltaX", deltaX),
+                    ("textLength", text?.Length),
+                    ("key", action == ForegroundAction.Key
+                        ? keyName : null)))
+                return (500, Error(
+                    "The audit log could not be written; the " +
+                    "action was refused."));
+
+            // Ripple-only intent (overlay arrow stays hidden);
+            // type/key have no point, so it ripples where it is.
+            try
+            {
+                if (ForegroundPolicy.NeedsPoint(action))
+                    CursorRequested?.Invoke(
+                        CursorAction.Ripple, x, y);
+                else
+                    CursorRequested?.Invoke(
+                        CursorAction.Ripple, null, null);
+            }
+            catch { /* presentation; policy already passed */ }
+            await Task.Delay(300);
+            if (SessionEndedError() is { } ended) return ended;
+            if (!ForegroundEnabledNow())
+                return (403, Error(
+                    "Foreground mode was disabled; action aborted."));
+
+            var foregroundNow = PenInput.Foreground();
+            if (foregroundNow is null ||
+                foregroundNow.Root != foreground.Root)
+                return (409, Error(
+                    "Foreground window changed; action aborted. " +
+                    "Re-check the screen before retrying."));
+            if (ForegroundPolicy.NeedsOcclusion(action) &&
+                !PenPolicy.IsOcclusionClear(
+                    foregroundNow.Root.ToInt64(),
+                    PenInput.RootAtPoint(x!.Value, y!.Value)
+                        .ToInt64()))
+                return (409, Error(
+                    "Point became occluded; action aborted."));
+            if (PenPolicy.ShouldYield(PenInput.NowTick(),
+                    PenInput.LastInputTick(), _lastOwnInputTick))
+                return (409, Error(
+                    "Owner input detected; yielding. " +
+                    "Re-check the screen before retrying."));
+
+            string execError = "";
+            bool restored = false;
+            var run = Task.Run(() =>
+            {
+                bool haveOriginal = ForegroundInput.TryGetCursor(
+                    out int originalX, out int originalY);
+                string inputError;
+                bool result = action switch
+                {
+                    ForegroundAction.Move => ForegroundInput.MoveTo(
+                        x!.Value, y!.Value, out inputError),
+                    ForegroundAction.Click => ForegroundInput.Click(
+                        x!.Value, y!.Value, rightButton,
+                        clicks, out inputError),
+                    ForegroundAction.Drag when expandedPath.Count > 0 =>
+                        ForegroundInput.DragPath(
+                            expandedPath,
+                            () => SessionEndedError() is not null ||
+                                  !ForegroundEnabledNow(),
+                            out inputError),
+                    ForegroundAction.Drag => ForegroundInput.Drag(
+                        x!.Value, y!.Value, toX!.Value, toY!.Value,
+                        () => SessionEndedError() is not null ||
+                              !ForegroundEnabledNow(),
+                        out inputError),
+                    ForegroundAction.Scroll =>
+                        ForegroundInput.Scroll(
+                            x!.Value, y!.Value, delta ?? 0,
+                            deltaX ?? 0, out inputError),
+                    ForegroundAction.Type => PenInput.TypeText(
+                        text!, out inputError),
+                    _ => PenInput.PressKey(
+                        virtualKey, needsCtrl, needsShift,
+                        out inputError)
+                };
+                execError = inputError;
+                // Put the owner's cursor back — unless he grabbed
+                // it meanwhile (position no longer where we left
+                // it), in which case his position wins.
+                if (haveOriginal &&
+                    ForegroundPolicy.RestoresCursor(action))
+                {
+                    int leftX = action == ForegroundAction.Drag
+                        ? toX!.Value : x!.Value;
+                    int leftY = action == ForegroundAction.Drag
+                        ? toY!.Value : y!.Value;
+                    if (ForegroundInput.TryGetCursor(
+                            out int curX, out int curY) &&
+                        ForegroundPolicy.ShouldRestoreAt(
+                            curX, curY, leftX, leftY))
+                        restored = ForegroundInput.MoveTo(
+                            originalX, originalY, out _);
+                }
+                return result;
+            });
+            bool ok;
+            if (await Task.WhenAny(run, Task.Delay(15_000)) == run)
+                ok = run.Result;
+            else
+                return (504, Error(
+                    "Foreground action timed out; it may still " +
+                    "complete. Re-check the screen before retrying."));
+            _lastOwnInputTick = PenInput.NowTick();
+            if (!ok)
+                return (409, Error(execError));
+            return (200, Ok(new Dictionary<string, object?>
+            {
+                ["action"] = actionName,
+                ["x"] = x, ["y"] = y,
+                ["toX"] = toX, ["toY"] = toY,
+                ["monitor"] = monitor,
+                ["process"] = foreground.ProcessName,
+                ["cursorRestored"] = restored,
+                ["textLength"] = text?.Length,
+                ["key"] = action == ForegroundAction.Key
+                    ? keyName : null
+            }));
+        }
+        finally
+        {
+            _foregroundGate.Release();
+        }
     }
 
     private async Task<(int, object)> ExecPowerShellAsync(Request req)

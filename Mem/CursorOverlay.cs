@@ -34,6 +34,11 @@ internal sealed class CursorOverlay : Form
     private DateTime? _rippleStart;
     private bool _shownOnce;
     private bool _arrowVisible; // explicit /cursor/show only
+    // 4.0.24: reused render targets. The animation ticks every
+    // 16 ms; allocating a Bitmap + row buffer per frame (and
+    // rendering twice per tick via PlaceAt + Tick) was pure churn.
+    private Bitmap? _bitmap;
+    private byte[]? _rowBuffer;
 
     public CursorOverlay()
     {
@@ -85,24 +90,24 @@ internal sealed class CursorOverlay : Form
     private int Scale(int logical) =>
         Math.Max(1, (int)Math.Round(logical * DeviceDpi / 96.0));
 
-    private void PlaceAt(Point tip)
+    private void PlaceAt(Point tip, bool render = true)
     {
         _tip = tip;
         int size = Scale(BaseSize);
         if (Size.Width != size) Size = new Size(size, size);
         Location = new Point(tip.X - Scale(TipInset),
                              tip.Y - Scale(TipInset));
-        Render();
+        if (render) Render();
     }
 
     public void ShowAt(Point? tip)
     {
         _arrowVisible = true;
-        if (tip is { } p && !_shownOnce) PlaceAt(p);
+        if (tip is { } p && !_shownOnce) PlaceAt(p, render: false);
         else if (tip is { } q) MoveTo(q);
-        if (!Visible) { CreateControl(); Render(); Show(); }
+        if (!Visible) { CreateControl(); Show(); }
         _shownOnce = true;
-        Render();
+        Render(); // once, after the window exists and is placed
     }
 
     public void MoveTo(Point tip)
@@ -110,7 +115,12 @@ internal sealed class CursorOverlay : Form
         // Hidden by default: moving only records the point; the
         // arrow appears solely after an explicit ShowAt.
         if (!_arrowVisible) { PlaceAt(tip); _shownOnce = true; return; }
-        if (!Visible) { PlaceAt(tip); CreateControl(); Render(); Show(); _shownOnce = true; return; }
+        if (!Visible)
+        {
+            PlaceAt(tip, render: false);
+            CreateControl(); Show(); Render();
+            _shownOnce = true; return;
+        }
         _from = _tip;
         _to = tip;
         _moveStart = DateTime.UtcNow;
@@ -123,7 +133,7 @@ internal sealed class CursorOverlay : Form
         // Ripple-only by default: place at the point, show just the
         // expanding ring, and Tick hides the window when it ends
         // (unless the arrow was explicitly shown).
-        if (tip is { } p) PlaceAt(p);
+        if (tip is { } p) PlaceAt(p, render: false);
         _shownOnce = true;
         if (!Visible) { CreateControl(); Show(); }
         // Reduced motion: start near the final ring so the signal is
@@ -150,13 +160,14 @@ internal sealed class CursorOverlay : Form
         if (_moving)
         {
             double t = (DateTime.UtcNow - _moveStart).TotalMilliseconds / 280.0;
-            if (t >= 1) { PlaceAt(_to); _moving = false; }
+            if (t >= 1) { PlaceAt(_to, render: false); _moving = false; }
             else
             {
                 double e = 1 - Math.Pow(1 - t, 3); // ease-out cubic
                 PlaceAt(new Point(
                     (int)(_from.X + (_to.X - _from.X) * e),
-                    (int)(_from.Y + (_to.Y - _from.Y) * e)));
+                    (int)(_from.Y + (_to.Y - _from.Y) * e)),
+                    render: false);
                 busy = true;
             }
         }
@@ -166,12 +177,13 @@ internal sealed class CursorOverlay : Form
                 _rippleStart = null;
             else busy = true;
         }
-        Render();
         if (!busy && !_moving && _rippleStart is null)
         {
             _timer.Stop();
-            if (!_arrowVisible && Visible) Hide();
+            // Hiding this tick: a final render would never be seen.
+            if (!_arrowVisible && Visible) { Hide(); return; }
         }
+        Render(); // exactly once per tick (4.0.24)
     }
 
     private void Draw(Graphics g)
@@ -292,7 +304,12 @@ internal sealed class CursorOverlay : Form
     {
         if (!IsHandleCreated) return;
         int size = Scale(BaseSize);
-        using var bmp = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+        if (_bitmap is null || _bitmap.Width != size)
+        {
+            _bitmap?.Dispose();
+            _bitmap = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+        }
+        var bmp = _bitmap;
         using (var g = Graphics.FromImage(bmp))
         {
             g.Clear(Color.Transparent);
@@ -324,11 +341,25 @@ internal sealed class CursorOverlay : Form
             try
             {
                 int rowBytes = size * 4;
-                var row = new byte[rowBytes];
-                for (int y = 0; y < size; y++)
+                if (data.Stride == rowBytes)
                 {
-                    Marshal.Copy(data.Scan0 + y * data.Stride, row, 0, rowBytes);
-                    Marshal.Copy(row, 0, bits + y * rowBytes, rowBytes);
+                    // Contiguous (the normal case): one copy of the
+                    // whole frame instead of size row copies.
+                    if (_rowBuffer is null || _rowBuffer.Length != rowBytes * size)
+                        _rowBuffer = new byte[rowBytes * size];
+                    Marshal.Copy(data.Scan0, _rowBuffer, 0, _rowBuffer.Length);
+                    Marshal.Copy(_rowBuffer, 0, bits, _rowBuffer.Length);
+                }
+                else
+                {
+                    if (_rowBuffer is null || _rowBuffer.Length != rowBytes)
+                        _rowBuffer = new byte[rowBytes];
+                    for (int y = 0; y < size; y++)
+                    {
+                        Marshal.Copy(data.Scan0 + y * data.Stride,
+                            _rowBuffer, 0, rowBytes);
+                        Marshal.Copy(_rowBuffer, 0, bits + y * rowBytes, rowBytes);
+                    }
                 }
             }
             finally { bmp.UnlockBits(data); }
@@ -359,7 +390,7 @@ internal sealed class CursorOverlay : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _timer.Dispose();
+        if (disposing) { _timer.Dispose(); _bitmap?.Dispose(); }
         base.Dispose(disposing);
     }
 }

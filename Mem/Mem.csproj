@@ -23,7 +23,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Mem</AssemblyName>
     <RootNamespace>Mem</RootNamespace>
-    <Version>4.0.21</Version>
+    <Version>4.0.24</Version>
     <ApplicationIcon Condition="Exists('app.ico')">app.ico</ApplicationIcon>
     <!-- Single-file self-contained publish; native libraries MUST be embedded
          so WebView2Loader.dll is present at runtime. -->

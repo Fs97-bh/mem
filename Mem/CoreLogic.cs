@@ -587,7 +587,14 @@ internal static class UrlClassifier
             case "https":
                 // Exact host only (4.0.18): subdomains are external,
                 // so a compromised *.muse.ai page gets no trust.
+                // 4.0.24: userinfo / non-default port on the exact
+                // host is not the real site shell (phishing shape,
+                // e.g. https://muse.ai@evil or muse.ai:8443), so
+                // it gets no internal trust, message or permission
+                // rights; it opens externally like any other site.
                 return uri.Host.Equals("muse.ai", StringComparison.OrdinalIgnoreCase)
+                    && uri.IsDefaultPort
+                    && string.IsNullOrEmpty(uri.UserInfo)
                     ? UrlKind.Internal
                     : UrlKind.ExternalWeb;
             case "http":
@@ -672,8 +679,13 @@ internal static class WindowPlacement
             if (visibleW >= 200 && visibleH >= 100)
             {
                 // Keep it reachable: title bar area inside the screen.
-                int cx = Math.Clamp(x, area.X - width + 200, area.Right - 200);
-                int cy = Math.Clamp(y, area.Y, area.Bottom - 60);
+                // 4.0.24: Math.Clamp throws when min > max, which a
+                // tiny working area (or a very narrow window) could
+                // produce; pin to the area edge instead of crashing.
+                int cx = Math.Clamp(x, area.X - width + 200,
+                    Math.Max(area.X - width + 200, area.Right - 200));
+                int cy = Math.Clamp(y, area.Y,
+                    Math.Max(area.Y, area.Bottom - 60));
                 return (cx, cy);
             }
         }
@@ -692,22 +704,31 @@ internal static class DialogText
     public static string Escape(string? text)
     {
         if (string.IsNullOrEmpty(text)) return "";
+        // 4.0.24 fast path: most dialog text is clean; avoid the
+        // StringBuilder + copy when nothing needs escaping.
+        bool clean = true;
+        foreach (char c in text)
+        {
+            if (NeedsEscape(c)) { clean = false; break; }
+        }
+        if (clean) return text;
         var sb = new System.Text.StringBuilder(text.Length);
         foreach (char c in text)
         {
-            bool bidi = c is '\u202A' or '\u202B' or '\u202C' or '\u202D'
-                or '\u202E' or '\u2066' or '\u2067' or '\u2068'
-                or '\u2069' or '\u200E' or '\u200F' or '\u061C'
-                or '\uFEFF';
-            bool control = (c < ' ' && c is not ('\n' or '\r' or '\t'))
-                || c == '\u007F';
-            if (bidi || control)
+            if (NeedsEscape(c))
                 sb.Append(System.Globalization.CultureInfo.InvariantCulture,
                     $"\\u{(int)c:X4}");
             else sb.Append(c);
         }
         return sb.ToString();
     }
+
+    private static bool NeedsEscape(char c) =>
+        c is '\u202A' or '\u202B' or '\u202C' or '\u202D'
+            or '\u202E' or '\u2066' or '\u2067' or '\u2068'
+            or '\u2069' or '\u200E' or '\u200F' or '\u061C'
+            or '\uFEFF' or '\u007F'
+        || (c < ' ' && c is not ('\n' or '\r' or '\t'));
 }
 
 /// <summary>Download policy: executable/script downloads always need
@@ -720,13 +741,19 @@ internal static class DownloadPolicy
         ".exe", ".msi", ".msix", ".appx", ".bat", ".cmd", ".ps1",
         ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
         ".scr", ".com", ".pif", ".hta", ".cpl", ".msc", ".reg",
-        ".inf", ".url", ".scf", ".msp", ".jar", ".dll", ".sys"
+        ".inf", ".url", ".scf", ".msp", ".jar", ".dll", ".sys",
+        // 4.0.24: shortcuts / ClickOnce launchers were missing.
+        ".lnk", ".application", ".appref-ms"
     };
 
     public static bool NeedsConfirmation(string? fileName)
     {
         if (string.IsNullOrWhiteSpace(fileName)) return true;
         string name = fileName.Trim().TrimEnd('.', ' ');
+        // 4.0.24: an NTFS alternate-data-stream suffix
+        // ("setup.exe:hidden") must not hide the real extension.
+        int colon = name.LastIndexOf(':');
+        if (colon > 0) name = name[..colon].TrimEnd('.', ' ');
         int dot = name.LastIndexOf('.');
         if (dot < 0) return false;
         return ExecutableExtensions.Contains(name[dot..]);
@@ -1059,20 +1086,41 @@ internal static class PenPolicy
         ["ctrl+a"] = 0x41, ["ctrl+c"] = 0x43, ["ctrl+v"] = 0x56,
         ["ctrl+x"] = 0x58, ["ctrl+z"] = 0x5A, ["ctrl+y"] = 0x59,
         ["ctrl+s"] = 0x53, ["ctrl+f"] = 0x46,
+        // 4.0.23 safe editing/navigation shortcuts only: no
+        // Alt/Win, no F-keys, no close/switch combos.
+        ["ctrl+b"] = 0x42, ["ctrl+i"] = 0x49, ["ctrl+u"] = 0x55,
+        ["ctrl+d"] = 0x44, ["ctrl+l"] = 0x4C, ["ctrl+k"] = 0x4B,
+        ["ctrl+home"] = 0x24, ["ctrl+end"] = 0x23,
+        ["ctrl+left"] = 0x25, ["ctrl+right"] = 0x27,
+        ["ctrl+backspace"] = 0x08, ["ctrl+delete"] = 0x2E,
+        ["shift+tab"] = 0x09,
+        ["shift+left"] = 0x25, ["shift+right"] = 0x27,
+        ["shift+up"] = 0x26, ["shift+down"] = 0x28,
+        ["shift+home"] = 0x24, ["shift+end"] = 0x23,
+        ["ctrl+shift+z"] = 0x5A,
+        ["ctrl+shift+left"] = 0x25, ["ctrl+shift+right"] = 0x27,
+        ["ctrl+shift+home"] = 0x24, ["ctrl+shift+end"] = 0x23,
     };
 
     /// <summary>Parse an allowlisted key name. ctrl combos report
     /// needsCtrl; everything else (alt+f4, win, f-keys, bare
     /// letters) is refused.</summary>
     public static bool TryParseKey(
-        string? name, out ushort virtualKey, out bool needsCtrl)
+        string? name, out ushort virtualKey, out bool needsCtrl) =>
+        TryParseKey(name, out virtualKey, out needsCtrl, out _);
+
+    public static bool TryParseKey(
+        string? name, out ushort virtualKey,
+        out bool needsCtrl, out bool needsShift)
     {
         virtualKey = 0;
         needsCtrl = false;
+        needsShift = false;
         if (string.IsNullOrWhiteSpace(name)) return false;
         string key = name.Trim().ToLowerInvariant();
         if (!Keys.TryGetValue(key, out virtualKey)) return false;
-        needsCtrl = key.StartsWith("ctrl+", StringComparison.Ordinal);
+        needsCtrl = key.Contains("ctrl+", StringComparison.Ordinal);
+        needsShift = key.Contains("shift+", StringComparison.Ordinal);
         return true;
     }
 
@@ -1095,6 +1143,169 @@ internal static class PenPolicy
     public static bool IsOcclusionClear(
         long foregroundRoot, long pointRoot) =>
         foregroundRoot != 0 && foregroundRoot == pointRoot;
+}
+
+/// <summary>Stage-3 explicit foreground actions. Unlike stage 2
+/// (synthetic pen, owner's mouse never moves), these drive the real
+/// mouse/keyboard via SendInput — which is why they exist only
+/// behind a separate explicit local enable, per control session.</summary>
+internal enum ForegroundAction
+{ Enable, Disable, Status, Move, Click, Drag, Scroll, Type, Key }
+
+/// <summary>
+/// One policy gate for stage 3, pure so tests run anywhere.
+/// - Enablement is bound to one control-session id: a new session
+///   (or Stop) starts disabled, always; there is no stored setting.
+/// - Window blocking is exactly the stage-2 gate (Mem's own window,
+///   consent/credential processes, consent/password/payment/2FA
+///   titles), so foreground input can never approve its own dialog.
+/// - Buttons are left/right only; scroll is bounded; drag steps are
+///   bounded; click/drag/scroll restore the owner's cursor position
+///   afterwards (move deliberately leaves it where it was sent).
+/// </summary>
+internal static class ForegroundPolicy
+{
+    public const int MaxScrollDelta = 1200; // 10 wheel notches
+    public const int MinDragSteps = 2;
+    public const int MaxDragSteps = 40;
+    public const int MaxClickCount = 3;
+    public const int MaxDragWaypoints = 20;
+    public const int MaxDragPathPoints = 240;
+
+    /// <summary>True only when foreground mode was explicitly
+    /// enabled for THIS session id.</summary>
+    public static bool IsEnabled(int enabledSessionId, int sessionId) =>
+        enabledSessionId > 0 && enabledSessionId == sessionId;
+
+    public static bool NeedsPoint(ForegroundAction action) =>
+        action is ForegroundAction.Move or ForegroundAction.Click
+            or ForegroundAction.Drag or ForegroundAction.Scroll;
+
+    public static bool NeedsEndPoint(ForegroundAction action) =>
+        action is ForegroundAction.Drag;
+
+    /// <summary>Occlusion must be clear for actions that act at a
+    /// point; a bare move only repositions the cursor.</summary>
+    public static bool NeedsOcclusion(ForegroundAction action) =>
+        action is ForegroundAction.Click or ForegroundAction.Drag
+            or ForegroundAction.Scroll;
+
+    /// <summary>Click/drag/scroll put the owner's cursor back where
+    /// it was; move is the one action whose point is the result.</summary>
+    public static bool RestoresCursor(ForegroundAction action) =>
+        action is ForegroundAction.Click or ForegroundAction.Drag
+            or ForegroundAction.Scroll;
+
+    public static bool TryParseButton(
+        string? name, out bool rightButton)
+    {
+        rightButton = false;
+        switch (name?.Trim().ToLowerInvariant())
+        {
+            case null or "" or "left": return true;
+            case "right": rightButton = true; return true;
+            default: return false;
+        }
+    }
+
+    public static bool IsScrollDeltaAllowed(int delta) =>
+        delta != 0 && Math.Abs(delta) <= MaxScrollDelta;
+
+    /// <summary>Vertical and/or horizontal wheel: at least one
+    /// axis non-zero, each bounded (4.0.23 horizontal scroll).</summary>
+    public static bool IsScrollAllowed(int delta, int deltaX) =>
+        (delta != 0 || deltaX != 0) &&
+        Math.Abs(delta) <= MaxScrollDelta &&
+        Math.Abs(deltaX) <= MaxScrollDelta;
+
+    public static bool IsClickCountAllowed(int count) =>
+        count is >= 1 and <= MaxClickCount;
+
+    /// <summary>Expand a precise drag path (start, waypoints...,
+    /// end) into interpolated points: smoothstep easing per
+    /// segment, every waypoint hit exactly, total bounded.
+    /// Returns empty when the path is invalid/too long.</summary>
+    public static List<(int X, int Y)> ExpandDragPath(
+        IReadOnlyList<(int X, int Y)> path)
+    {
+        var result = new List<(int X, int Y)>();
+        if (path.Count < 2 || path.Count > MaxDragWaypoints + 2)
+            return result;
+        result.Add(path[0]);
+        for (int seg = 1; seg < path.Count; seg++)
+        {
+            var (fx, fy) = path[seg - 1];
+            var (tx, ty) = path[seg];
+            int steps = DragSteps(fx, fy, tx, ty);
+            for (int step = 1; step <= steps; step++)
+            {
+                if (result.Count >= MaxDragPathPoints)
+                    return new List<(int X, int Y)>();
+                double t = (double)step / steps;
+                double eased = t * t * (3 - 2 * t); // smoothstep
+                result.Add(step == steps ? (tx, ty) :
+                    ((int)Math.Round(fx + (tx - fx) * eased),
+                     (int)Math.Round(fy + (ty - fy) * eased)));
+            }
+        }
+        return result;
+    }
+
+    /// <summary>Drag interpolation steps: roughly one per 40px,
+    /// clamped so a short drag still moves and a cross-screen drag
+    /// stays time-bounded.</summary>
+    public static int DragSteps(int fromX, int fromY, int toX, int toY)
+    {
+        double distance = Math.Sqrt(
+            Math.Pow(toX - fromX, 2) + Math.Pow(toY - fromY, 2));
+        return Math.Clamp(
+            (int)Math.Ceiling(distance / 40.0),
+            MinDragSteps, MaxDragSteps);
+    }
+
+    /// <summary>Point at step/steps along a drag (step 0 = start,
+    /// step == steps = end, exact).</summary>
+    public static (int X, int Y) DragPointAt(
+        int fromX, int fromY, int toX, int toY, int step, int steps)
+    {
+        if (steps <= 0 || step >= steps) return (toX, toY);
+        if (step <= 0) return (fromX, fromY);
+        double t = (double)step / steps;
+        return ((int)Math.Round(fromX + (toX - fromX) * t),
+                (int)Math.Round(fromY + (toY - fromY) * t));
+    }
+
+    /// <summary>Restore only if the cursor is still where we left
+    /// it (within a couple of px): if the owner grabbed the mouse
+    /// meanwhile, his position wins and we never yank it back.</summary>
+    public static bool ShouldRestoreAt(
+        int currentX, int currentY, int leftAtX, int leftAtY) =>
+        Math.Abs(currentX - leftAtX) <= 2 &&
+        Math.Abs(currentY - leftAtY) <= 2;
+
+    /// <summary>Owner-fight detection during a drag: the cursor is
+    /// far from where our last injected move put it, so a physical
+    /// hand is on the mouse — abort and release the button.</summary>
+    public static bool OwnerFighting(
+        int currentX, int currentY, int expectedX, int expectedY) =>
+        Math.Abs(currentX - expectedX) > 30 ||
+        Math.Abs(currentY - expectedY) > 30;
+
+    /// <summary>Normalize a physical coordinate to the 0..65535
+    /// absolute range SendInput expects over the virtual desktop.</summary>
+    public static int NormalizeAbsolute(
+        int value, int virtualOrigin, int virtualSize)
+    {
+        if (virtualSize <= 1) return 0;
+        double t = (double)(value - virtualOrigin) / (virtualSize - 1);
+        return (int)Math.Round(Math.Clamp(t, 0.0, 1.0) * 65535.0);
+    }
+
+    /// <summary>Same hard block as stage 2: consent, credential,
+    /// password, payment and 2FA windows are never driven.</summary>
+    public static UiDecision ClassifyWindow(
+        string? windowTitle, string? processName, bool isOwnProcess) =>
+        PenPolicy.ClassifyWindow(windowTitle, processName, isOwnProcess);
 }
 
 /// <summary>
